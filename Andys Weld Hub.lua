@@ -85,18 +85,17 @@ local R15_CREEP_GUESS, R15_MOST_CREEP, R15_LEARN_CREEP = 5.8, 12, 0.5 -- studs p
 local R15_PUSH_TIME = 0.2 -- seconds
 local R15_PUSH_LIFT = 48 -- studs per second up that a push gives them
 -- They only move sideways while you push, so steering is one step after another. Measured: pushing with 3, 5 and 8
--- studs per second moves them about 2, 9 and 25 studs, a little less against their front or back.
-local R15_STEP_BASE, R15_STEP_ROOT, R15_FRONT_EXTRA = 0.5, 1.6, 1.15
+-- studs per second moves them about 2, 9 and 25 studs.
+local R15_STEP_BASE, R15_STEP_ROOT = 0.5, 1.6
 -- Harder pushes drive you into them, and the game throws them out spinning.
 local R15_SHORTEST_STEP, R15_LONGEST_STEP = 2, 6 -- studs
 local R15_STEP_PAUSE = 0.45 -- seconds after a push until you have seen where it got them
 local R15_CALM = 0.2 -- seconds you hold them before a push. Pushed while falling they shoot off
-local R15_BACK_OFF = 0.1 -- seconds you leave them before a push. Turning right under them knocks them over
-local R15_UPRIGHT = 0.95 -- how upright they have to be for a push, 1 is completely
+local R15_UPRIGHT = 0.98 -- how upright they have to be for a push, 1 is completely
 local R15_FOOT_OUT = 0.3 -- studs your lower end is away from under their middle. Further out lifts and moves them less
 local R15_PRESS, R15_REACH = 0.05, -0.03 -- studs you lean into their hip, and reach above it
 -- Pushes slowly turn them. Turning yourself a little the other way turns them back.
-local R15_TURN_BACK, R15_MOST_TURN = 0.4, math.rad(8) -- radians per radian they are off, radians
+local R15_TURN_BACK, R15_MOST_TURN = 0.4, math.rad(4) -- radians per radian they are off, radians
 local R15_TOO_LOW = 7 -- studs below the wanted height where you lift them before pushing. Pushed on the ground they shoot off
 -- They only ever rise on you, so going down is letting them drop and catching them again.
 local R15_TOO_HIGH = 2.5 -- studs above the wanted height before you let them drop
@@ -431,11 +430,10 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local sideways = math.abs(left.X) > math.abs(left.Z)
 		local direction = sideways and Vector3.new(left.X > 0 and 1 or -1, 0, 0) or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
 		local pushSpeed = R15_STEP_BASE + R15_STEP_ROOT * math.sqrt(math.min(left:Dot(direction), R15_LONGEST_STEP))
-		if not sideways then pushSpeed *= R15_FRONT_EXTRA end
 		local turn = math.clamp(turned * R15_TURN_BACK, -R15_MOST_TURN, R15_MOST_TURN)
 		leanOffset = CFrame.Angles(0, turn, 0) * leanAgainst(direction)
 		leanPush = direction * pushSpeed - Vector3.new(0, 10, 0)
-		pushedAt = now + R15_BACK_OFF
+		pushedAt = now
 	end
 
 	local function stepTowards(wanted, height, speed, now, dt)
@@ -449,11 +447,9 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		if since > R15_PUSH_TIME + R15_STEP_PAUSE and calmSince and now - calmSince > R15_CALM and speed.Y > -5
 			and theirRoot.CFrame.UpVector.Y > R15_UPRIGHT and height > goal - R15_TOO_LOW and ahead:Dot(way) > R15_SHORTEST_STEP then
 			startPush(now, ahead)
-			since = now - pushedAt
+			since = 0
 		end
-		if since < 0 then
-			letDrop()
-		elseif since < R15_PUSH_TIME then
+		if since < R15_PUSH_TIME then
 			offset, push, lifting, calmSince = leanOffset, leanPush, R15_PUSH_LIFT, nil
 		else
 			hover(height, speed)
