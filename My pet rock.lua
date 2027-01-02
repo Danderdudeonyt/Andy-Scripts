@@ -23,6 +23,7 @@ local JOIN_SETTLE = 6 -- seconds after joining for rock ages to load
 local FARM_RETRY = 4 -- seconds between tries on a farm target that is still holding its rock
 local HOP_DELAY = 3 -- seconds to stay after the last target so a steal can register
 local TELEPORT_TIMEOUT = 25
+local CONNECT_GRACE = 30 -- seconds after starting in which scriptnow may still be connecting
 local SECONDS_PER_DAY = 86400
 
 local environment = type(getgenv) == "function" and getgenv() or _G
@@ -41,8 +42,17 @@ local autoEnabled = {}
 local autoDone = {}
 local rockLocked = false
 
+-- scriptnow sets SNStop when it connects, which can be after this script resumed from a hop. That is not a stop.
+local startedBeforeScriptnow = stopCount == nil
+local function stopRequested()
+	if stopCount == nil or (startedBeforeScriptnow and os.clock() - startedAt < CONNECT_GRACE) then
+		stopCount = environment.SNStop
+	end
+	return environment.SNStop ~= stopCount
+end
+
 local function running()
-	return alive and environment.RockGrabberRun == runToken and environment.SNStop == stopCount
+	return alive and environment.RockGrabberRun == runToken and not stopRequested()
 end
 
 local Window = SN:CreateWindow({
