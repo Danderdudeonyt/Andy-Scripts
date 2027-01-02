@@ -95,6 +95,7 @@ local SWEEPS = {
 	steer = { height = -3.25, reach = 4, speed = 32, contact = 0.04, rest = 0.13 }, -- softer, so more of it goes sideways
 	launch = { height = -2.7, reach = 3, speed = 95, contact = 0.05, rest = 0.2 }, -- shorter is slower, which kicks harder
 	-- The ground swallows a quick sweep, so this one stops under them for a moment.
+	-- It can throw them hundreds of studs up, so only launches use it.
 	liftOff = { height = -3.1, reach = 4, speed = 50, contact = 0.07, rest = 0.14, stop = 0.07 },
 }
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second the floor moves under their feet
@@ -1357,7 +1358,9 @@ local LIFT_MODES = {
 	end,
 	control = function(ride, dt)
 		local steer = steeringVelocity()
-		ride.height = math.max((ride.height or ride.startHeight + CONTROL_CLEARANCE) + steer.Y * dt, ride.theirHeight - 60)
+		ride.height = ride.height or ride.startHeight + CONTROL_CLEARANCE
+		-- Going down, the wanted height does not run far ahead of them.
+		if steer.Y > 0 or ride.height > ride.theirHeight - 60 then ride.height += steer.Y * dt end
 		ride:fly(ride.height, flat(steer))
 		return "WASD, Space and Ctrl move"
 	end,
@@ -1492,7 +1495,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		if self.theirHeight > height and self.theirSpeed.Y > THROWN_SPEED then return end
 		if self:canKick() and (onGround or self.nextSpeed.Y < climb - usual.speed / 2) then
 			local sinking = climb - self.nextSpeed.Y > usual.speed * 1.2
-			self:kick(self:liftOffOr((onGround or sinking) and SWEEPS.hold or usual), wanted)
+			self:kick((onGround or sinking) and SWEEPS.hold or usual, wanted)
 		end
 	end
 
