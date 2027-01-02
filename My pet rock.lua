@@ -57,8 +57,8 @@ local FLING_SPEED = 12000 -- studs per second other players see your character h
 local FLING_RANGE = 3000 -- studs; rocks further away than this have already left the map
 local BRING_SPEED = 30 -- studs per second the rock pushes a player towards you
 local BRING_DISTANCE = 12 -- studs from you at which a player counts as brought
-local BRING_TIMEOUT = 15 -- seconds per player
-local BRING_SLIP = 10 -- studs a player may fall behind the rock's front before it goes behind them again
+local BRING_TIMEOUT = 10 -- seconds per player, on top of twice the time the distance needs
+local BRING_SLIP = 35 -- studs a player may fall behind the rock's front before it goes behind them again; they see it up to a second late
 local BRING_RANGE = 2000 -- studs
 local OVERHEAD_GAP = 70 -- studs between you and the underside of your held rock
 local LONG_ROPE = 5000 -- studs
@@ -870,6 +870,9 @@ local function holdRock()
 	end
 
 	local myRoot = rootOf(LocalPlayer)
+	local assembly = handle.AssemblyRootPart
+	-- Fresh out of the backpack it is welded to your hand for a moment, and moving it would move you.
+	if assembly and myRoot and assembly == myRoot.AssemblyRootPart then return end
 	if rockGoal then
 		handle.CFrame = rockGoal.cframe
 		handle.AssemblyLinearVelocity = rockGoal.velocity
@@ -883,11 +886,11 @@ end
 -- Places the rock behind the player and moves its front edge towards you at a steady speed.
 local function pushToMe(player, handle, stillWanted)
 	local radius = math.max(handle.Size.X, handle.Size.Z) / 2
-	local deadline = os.clock() + BRING_TIMEOUT
+	local deadline
 	local front -- studs left between the rock's front edge and you
 	local last = os.clock()
 
-	while stillWanted() and os.clock() < deadline do
+	while stillWanted() and not (deadline and os.clock() > deadline) do
 		local myRoot, theirRoot = rootOf(LocalPlayer), rootOf(player)
 		if not myRoot or not theirRoot or not handle:IsDescendantOf(workspace) then return false end
 		local offset = flat(theirRoot.Position - myRoot.Position)
@@ -896,6 +899,7 @@ local function pushToMe(player, handle, stillWanted)
 		if not (distance < BRING_RANGE) then return false end
 
 		local now = os.clock()
+		deadline = deadline or now + BRING_TIMEOUT + 2 * distance / BRING_SPEED
 		local away = offset.Unit
 		if not front or distance > front + BRING_SLIP or distance < front - BRING_SLIP then front = distance + 6 end
 		front = math.max(front - BRING_SPEED * (now - last), BRING_DISTANCE - 2)
