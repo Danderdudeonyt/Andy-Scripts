@@ -104,7 +104,7 @@ local R15_FOLLOW = 105 -- studs per second squared for every stud per second you
 local R15_FOLLOW_GAIN, R15_MOST_FOLLOW = 4, 250 -- per second, studs per second squared
 -- Lying a hair too close lifts them all the time, so you learn how much to hold against it.
 local R15_LIFT_GUESS, R15_MOST_LIFT = 70, 200 -- studs per second squared
-local R15_LEARN_LIFT = 8 -- per second squared for every stud they are off, at most 5 studs
+local R15_LEARN_LIFT = 1.5 -- per second squared for every stud they are off, at most 5 studs
 local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs for the launch
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
 -- Holding on is what makes them faster: about 350000 studs per second more every second.
