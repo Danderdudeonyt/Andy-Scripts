@@ -91,8 +91,11 @@ local KICK_PERIOD = 0.13 -- seconds between the starts of two kicks, at least
 local KICK_SPEED = 42 -- studs per second a kick gives them
 local KICK_REST = -6 -- studs; where you wait between kicks
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second the floor moves under their feet
-local SIDE_CAUTION = 0.5 -- how much of a wrong sideways speed one kick corrects
-local MOST_GRIP = 750 -- the most of that
+local SIDE_CAUTION = 0.35 -- how much of a wrong sideways speed one kick corrects
+local MOST_SIDE_KICK = 25 -- studs per second
+local LEARN_SPEED = 3 -- how fast a lift learns that its kicks are stronger or weaker than expected
+local LEARN_PUSH = 4
+local MOST_LEARNED = 150 -- studs per second squared
 local AIR_BRAKE = 115 -- studs per second squared towards their walking speed while nothing is under them
 local TURN_TIME = 0.4 -- seconds to believe they walk in another direction than they face
 local AIR_LOSS = 9 -- studs per second the air takes back between two kicks, averaged
@@ -1337,7 +1340,7 @@ end
 local LIFT_MODES = {
 	elevator = function(ride)
 		local height = ride.startHeight + LiftHeight:Get()
-		ride:fly(height, Vector3.zero)
+		ride:fly(height)
 		return math.abs(height - ride.theirHeight) < 6 and "holding" or "lifting"
 	end,
 	control = function(ride, dt)
@@ -1384,6 +1387,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	local offset, push, spin = CFrame.new(0, -20, 0), Vector3.zero, 0
 	local sent = {} -- what you did to them that you cannot see yet
 	local backwards = Vector3.new(0, 0, 1)
+	local seenSpeed, learned = 0, 0
 	local finished, lastText, failure
 
 	local function place(height)
@@ -1403,14 +1407,18 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 	-- Their feet push off against you, and since you move along with them, every step would make them
 	-- faster without end. So under someone who walks you move backwards at their walking speed.
-	local function pushSideways(wanted, seconds)
-		local change = (wanted - flat(ride.nextSpeed)) * SIDE_CAUTION
-		local lost = wanted - ride.walk
-		if lost.Magnitude > AIR_LOSS then lost = lost.Unit * AIR_LOSS end
-		change += lost
-		local most = MOST_GRIP * seconds
-		if change.Magnitude > most then change = change.Unit * most end
-		local acceleration = change * (1 / seconds)
+	-- Without somewhere to steer them to there is no correction: it would arrive late, often after they
+	-- have already turned, and the air slows them down anyway.
+	local function pushSideways(wanted)
+		local change = Vector3.zero
+		if wanted then
+			change = (wanted - flat(ride.nextSpeed)) * SIDE_CAUTION
+			local lost = wanted - ride.walk
+			if lost.Magnitude > AIR_LOSS then lost = lost.Unit * AIR_LOSS end
+			change += lost
+			if change.Magnitude > MOST_SIDE_KICK then change = change.Unit * MOST_SIDE_KICK end
+		end
+		local acceleration = change * (1 / KICK_TIME)
 		push = ride.treadmill + theirRoot.CFrame.Rotation:VectorToObjectSpace(acceleration * (1 / FLOOR_GRIP))
 		spin = 0
 		return acceleration
@@ -1433,7 +1441,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		if self.now - (self.kickedAt or 0) >= KICK_PERIOD and (onGround or self.nextSpeed.Y < climb - KICK_SPEED / 2) then
 			if not self.kickedAt and math.abs(self.theirSpeed.Y) < 2 then self.firstKick = self.now end
 			self.kickedAt = self.now
-			self.grip = pushSideways(wanted, KICK_TIME)
+			self.grip = pushSideways(wanted)
 		end
 		local up = -workspace.Gravity
 		if self.kickedAt and self.now - self.kickedAt < KICK_TIME then
@@ -1449,7 +1457,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	function ride:airFloor()
 		if self.now % (AIR_FLOOR_TIME * 2) < AIR_FLOOR_TIME then
 			place(AIR_FLOOR)
-			pushSideways(self.walk, AIR_FLOOR_TIME)
+			pushSideways()
 		else
 			self:away()
 		end
@@ -1460,7 +1468,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		local missing = LaunchPower:Get() - self.nextSpeed.Y
 		local up = missing > 5 and math.min(LAUNCH_PUSH, missing / self.dt) or 0
 		place(up / PUSH_PER_STUD - STANDING_ON_YOU)
-		pushSideways(flat(self.nextSpeed), KICK_TIME)
+		pushSideways()
 		remember(Vector3.new(0, up, 0), self.dt)
 		return up == 0
 	end
@@ -1476,7 +1484,6 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	local function step(dt)
 		if finished or not theirRoot.Parent then return end
 		local now = os.clock()
-		while sent[1] and sent[1].at < now - liftDelay do table.remove(sent, 1) end
 		ride.now, ride.dt = now, math.max(dt, 1e-3)
 		ride.theirHeight = theirRoot.Position.Y
 		ride.theirSpeed = theirRoot.AssemblyLinearVelocity
@@ -1492,11 +1499,22 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			backwards += (flat(seen) - backwards) * math.min(1, dt / TURN_TIME)
 			ride.treadmill = backwards * pace
 		end
+		while sent[1] and sent[1].at < now - liftDelay do
+			seenSpeed += (sent[1].acceleration.Y + learned) * sent[1].dt
+			table.remove(sent, 1)
+		end
+		if ride.theirHeight > ride.startHeight + 3 then
+			local wrong = ride.theirSpeed.Y - seenSpeed
+			seenSpeed += wrong * math.min(1, LEARN_SPEED * dt)
+			learned = math.clamp(learned + wrong * LEARN_PUSH * dt, -MOST_LEARNED, MOST_LEARNED)
+		else
+			seenSpeed = ride.theirSpeed.Y
+		end
 		-- Where they will be once everything you did has reached your screen.
 		local position, speed = theirRoot.Position, ride.theirSpeed
 		for _, done in sent do
 			position += speed * done.dt
-			speed += done.acceleration * done.dt
+			speed += (done.acceleration + Vector3.new(0, learned, 0)) * done.dt
 			if position.Y < ride.startHeight and speed.Y < 0 then speed = flat(speed) end
 			local change = ride.walk - flat(speed)
 			if change.Magnitude > AIR_BRAKE * done.dt then change = change.Unit * (AIR_BRAKE * done.dt) end
