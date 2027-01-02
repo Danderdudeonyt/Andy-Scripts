@@ -82,8 +82,9 @@ local SPIN_RETURN = 0.3 -- seconds you are held still back at your old spot
 local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand on you lying flat
 -- How a player moves while you are locked under their feet, measured in this game.
 local LIFT_DELAY = 0.5 -- seconds between you pushing and seeing them move, until a lift has measured it
+local SHORTEST_DELAY, LONGEST_DELAY, DELAY_STEP = 0.25, 0.8, 0.05
+local DELAY_MEMORY = 3 -- seconds
 local LOCK_TIME = 0.5 -- seconds until they see you under them, before anything else starts
-local SPEED_UP_TIME = 0.03 -- seconds before a push shows as movement
 -- A kick is you sweeping past under their feet, from one side of them to the other. Resting under them
 -- would do too, but when a position arrives late they see you stay there, and that throws them far up.
 local SWEEPS = {
@@ -91,7 +92,7 @@ local SWEEPS = {
 	-- seconds until the next one
 	hold = { height = -2.8, reach = 6, speed = 37, contact = 0.03, rest = 0.13 },
 	steer = { height = -3.25, reach = 4, speed = 32, contact = 0.04, rest = 0.13 }, -- softer, so more of it goes sideways
-	launch = { height = -3, reach = 3, speed = 85, contact = 0.05, rest = 0.2 }, -- shorter is slower, which kicks harder
+	launch = { height = -2.7, reach = 3, speed = 95, contact = 0.05, rest = 0.2 }, -- shorter is slower, which kicks harder
 }
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second the floor moves under their feet
 local SIDE_CAUTION = 0.6 -- how much of a wrong sideways speed one kick corrects
@@ -1397,7 +1398,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	-- Where they are right now, which you only see liftDelay later. It is calculated from your kicks and
 	-- slowly corrected by what you see; history is what it was, to compare like with like.
 	local height, speed, history = theirRoot.Position.Y, Vector3.zero, {}
-	local learned = 0
+	local learned, misses = 0, {}
 	local backwards = Vector3.new(0, 0, 1)
 	local finished, lastText, failure
 
@@ -1450,11 +1451,6 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		local usual = wanted and SWEEPS.steer or SWEEPS.hold
 		self:beside(self.sweep or usual)
 		if self.now - self.startedAt < LOCK_TIME then return end
-		if self.firstKick and self.theirSpeed.Y > 5 then
-			liftDelay = math.clamp(self.now - self.firstKick - SPEED_UP_TIME, 0.2, 0.8)
-			self.firstKick = nil
-		end
-
 		local missing = height - self.theirHeight
 		if math.abs(missing) < 20 then
 			self.raise = math.clamp((self.raise or 0) + missing * HEIGHT_TRIM * self.dt, -15, 15)
@@ -1462,7 +1458,6 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		local climb = math.clamp((height + (self.raise or 0) - self.nextHeight) * 1.2, -SINK_SPEED, ELEVATOR_SPEED)
 		local onGround = climb > 0 and self.theirHeight < self.startHeight + 3 and self.theirSpeed.Y < 10
 		if self:canKick() and (onGround or self.nextSpeed.Y < climb - usual.speed / 2) then
-			if not self.kickedAt and math.abs(self.theirSpeed.Y) < 2 then self.firstKick = self.now end
 			local sinking = climb - self.nextSpeed.Y > usual.speed * 1.2
 			self:kick(sinking and SWEEPS.hold or usual, wanted)
 		end
@@ -1496,6 +1491,29 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		lockTo(myRoot, theirRoot)
 	end
 
+	-- What you would be seeing now if it took this long to reach you.
+	local function seenNow(delay)
+		local newest
+		for _, entry in history do
+			if entry.at > ride.now - delay then break end
+			newest = entry
+		end
+		return newest
+	end
+
+	-- The delay that explains best what you see wins. It differs from player to player.
+	local function measureDelay(dt)
+		if ride.theirHeight < ride.startHeight + 3 or not seenNow(LONGEST_DELAY) then return end
+		local best
+		for delay = SHORTEST_DELAY, LONGEST_DELAY + 0.001, DELAY_STEP do
+			local key = math.floor(delay * 100 + 0.5)
+			local miss = math.abs(ride.theirSpeed.Y - seenNow(delay).speed.Y)
+			misses[key] = (misses[key] or 0) * (1 - dt / DELAY_MEMORY) + miss * dt
+			if not best or misses[key] < misses[best] then best = key end
+		end
+		liftDelay += (best / 100 - liftDelay) * math.min(1, dt * 2)
+	end
+
 	local function predict(dt)
 		local gained = (ride.gained or Vector3.zero) + Vector3.new(0, (learned - workspace.Gravity) * dt, 0)
 		ride.gained = nil
@@ -1509,9 +1527,10 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			if speed.Y < 0 then speed = flat(speed) end
 		end
 		table.insert(history, { at = ride.now, height = height, speed = speed })
-		while history[2] and history[2].at <= ride.now - liftDelay do table.remove(history, 1) end
-		local past = history[1]
-		if past.at > ride.now - liftDelay then return end
+		while history[2] and history[2].at <= ride.now - LONGEST_DELAY do table.remove(history, 1) end
+		measureDelay(dt)
+		local past = seenNow(liftDelay)
+		if not past then return end
 		local wrong = ride.theirSpeed - past.speed
 		local speedFix = wrong * math.min(1, TRUST_SPEED * dt)
 		local heightFix = (ride.theirHeight - past.height) * math.min(1, TRUST_HEIGHT * dt)
