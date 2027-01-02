@@ -108,11 +108,12 @@ local R15_SEEN_LATE = 0.42 -- seconds until you see what you did to them
 -- A floor only carries players who weigh less than it. Those follow your speed, so you ride them smoothly instead of
 -- pushing and dropping.
 local R15_FOLLOW = 105 -- studs per second squared for every stud per second you move
-local R15_FOLLOW_LATE = 0.3 -- seconds
 local R15_FOLLOW_GAIN, R15_MOST_FOLLOW = 4, 250 -- per second, studs per second squared
--- Lying a hair too close lifts them all the time, so you learn how much to hold against it.
-local R15_LIFT_GUESS, R15_MOST_LIFT = 70, 200 -- studs per second squared
-local R15_LEARN_LIFT = 1.5 -- per second squared for every stud they are off, at most 5 studs
+-- Touching them also lifts them, the harder the more you outweigh them. How hard is learned from what they really do.
+local R15_FOLLOW_GAP = 0.1 -- studs lower than right under their feet. Closer lifts them far more
+local R15_LIFT_GUESS, R15_LIFT_PER_WEIGHT = 40, 400 -- studs per second squared, the same for every time you outweigh them
+local R15_MOST_LIFT, R15_LEARN_LIFT = 900, 2 -- studs per second squared, per second
+local R15_RUNAWAY = 70 -- studs per second up at which you let go until they come down again
 local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs for the launch
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
 -- Holding on is what makes them faster: about 350000 studs per second more every second.
@@ -361,7 +362,9 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local did = {} -- what you did to them that you cannot see yet
 	local lifting = 0 -- the speed they go up at, nil while nothing holds them
 	local sent = {} -- speed you gave them that you cannot see yet
-	local lift = R15_LIFT_GUESS
+	local expected = {} -- how fast you thought they would be by the time you see it
+	local lift = R15_LIFT_GUESS + R15_LIFT_PER_WEIGHT * math.max(0, myRoot.AssemblyMass / theirRoot.AssemblyMass - 1)
+	local runaway = false
 	local pushedAt, calmSince, leanOffset, leanPush
 	local creep = R15_CREEP_GUESS
 	local stuck = false -- something above them keeps them from rising
@@ -469,19 +472,32 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	end
 
 	local function carryAlong(wanted, now, dt)
-		while sent[1] and now - sent[1].at > R15_FOLLOW_LATE do table.remove(sent, 1) end
+		while sent[1] and now - sent[1].at > R15_SEEN_LATE do table.remove(sent, 1) end
+		while expected[2] and expected[2].at <= now - R15_SEEN_LATE do table.remove(expected, 1) end
 		local speed = theirRoot.AssemblyLinearVelocity
-		local height = theirRoot.Position.Y + speed.Y * R15_FOLLOW_LATE
+		local height = theirRoot.Position.Y + speed.Y * R15_SEEN_LATE
+		-- What they do beyond what was expected of them is the lift that was not accounted for.
+		if expected[1] and expected[1].at <= now - R15_SEEN_LATE and theirRoot.Position.Y > startHeight + 1 then
+			local wrong = (speed.Y - expected[1].speed) / R15_SEEN_LATE
+			lift = math.clamp(lift + wrong * R15_LEARN_LIFT * dt, -R15_MOST_LIFT, R15_MOST_LIFT)
+		end
 		for _, past in sent do
 			speed += past.gain
-			height += past.gain.Y * (R15_FOLLOW_LATE - (now - past.at))
+			height += past.gain.Y * (R15_SEEN_LATE - (now - past.at))
+		end
+		table.insert(expected, { at = now, speed = speed.Y })
+		runaway = theirRoot.AssemblyLinearVelocity.Y > (runaway and 0 or R15_RUNAWAY)
+		if runaway then
+			letDrop()
+			table.insert(sent, { at = now, gain = Vector3.new(0, -workspace.Gravity * dt, 0) })
+			return
 		end
 		local up = math.clamp((goal - height) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
 		local pull = (wanted + Vector3.new(0, up, 0) - speed) * R15_FOLLOW_GAIN
 		if pull.Magnitude > R15_MOST_FOLLOW then pull = pull.Unit * R15_MOST_FOLLOW end
+		pull = Vector3.new(pull.X, math.max(pull.Y, -workspace.Gravity), pull.Z) -- nothing pulls them down but gravity
 		table.insert(sent, { at = now, gain = pull * dt })
-		lift = math.clamp(lift + math.clamp(height - goal, -5, 5) * R15_LEARN_LIFT * dt, -R15_MOST_LIFT, R15_MOST_LIFT)
-		offset = CFrame.new(0, rest, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+		offset = CFrame.new(0, rest - R15_FOLLOW_GAP, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
 		-- What you send counts from where they face.
 		push = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0):VectorToObjectSpace((pull - Vector3.new(0, lift, 0)) / R15_FOLLOW)
 	end
