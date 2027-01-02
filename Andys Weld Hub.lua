@@ -80,6 +80,8 @@ local R15_RISE = 27.2 -- studs per second up for every stud you are closer than 
 local R15_REST = 0.01 -- studs closer than your body's thickness, so they never lose their floor
 -- To move them you lean from under their feet up against their hip and push. That also lifts them, so every push is
 -- followed by a short drop. Pushing and dropping take turns while you steer.
+-- Right under their feet they still creep up, so you lie a little lower. How much is learned for each player.
+local R15_CREEP_GUESS, R15_MOST_CREEP, R15_LEARN_CREEP = 5.8, 12, 0.5 -- studs per second, the same, per second
 local R15_PUSH_TIME = 0.2 -- seconds
 local R15_PUSH_LIFT = 48 -- studs per second up that a push gives them
 -- They only move sideways while you push, so steering is one step after another. Measured: pushing with 3, 5 and 8
@@ -342,6 +344,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local sent = {} -- speed you gave them that you cannot see yet
 	local lift = R15_LIFT_GUESS
 	local pushedAt, calmSince, leanOffset, leanPush
+	local creep = R15_CREEP_GUESS
 	local lastWay = Vector3.zero
 	local aim -- where you are steering them to, nil while you are not
 	local startYaw = yawOf(theirRoot.CFrame)
@@ -357,6 +360,11 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		table.insert(did, { at = now, dt = dt, lift = lifting })
 		while did[1].at < now - R15_SEEN_LATE do table.remove(did, 1) end
 		local height, speed = theirRoot.Position.Y, theirRoot.AssemblyLinearVelocity
+		-- Held for a while, so what you see them do should be what you meant.
+		if calmSince and now - calmSince > R15_SEEN_LATE * 1.5 and did[1].lift and height > startHeight + 1 then
+			local wrong = math.clamp(speed.Y - did[1].lift, -5, 5)
+			creep = math.clamp(creep + wrong * R15_LEARN_CREEP * dt, 0, R15_MOST_CREEP)
+		end
 		for _, past in did do
 			if past.lift then
 				speed = Vector3.new(0, past.lift, 0)
@@ -370,7 +378,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	end
 
 	local function lie(up)
-		offset = CFrame.new(0, rest + math.max(up, 0) / R15_RISE, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+		offset = CFrame.new(0, rest + (math.max(up, 0) - creep) / R15_RISE, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
 		push = Vector3.zero
 		lifting, calmSince = math.max(up, 0), calmSince or os.clock()
 	end
