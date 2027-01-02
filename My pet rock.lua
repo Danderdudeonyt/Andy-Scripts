@@ -58,7 +58,9 @@ local FLING_RANGE = 3000 -- studs; rocks further away than this have already lef
 local BRING_SPEED = 30 -- studs per second the rock pushes a player towards you
 local BRING_DISTANCE = 12 -- studs from you at which a player counts as brought
 local BRING_TIMEOUT = 10 -- seconds per player, on top of twice the time the distance needs
-local BRING_SLIP = 35 -- studs a player may fall behind the rock's front before it goes behind them again; they see it up to a second late
+local BRING_DELAY = 0.5 -- seconds other players see the rock late
+local BRING_UNDERCUT = 6 -- studs the rock's middle stays below a player's, so it never presses them through the floor
+local BRING_SLIP = 5 + BRING_SPEED * 1.1 -- studs a player may fall behind the rock's front before it goes behind them again; they see it up to a second late
 local BRING_RANGE = 2000 -- studs
 local OVERHEAD_GAP = 70 -- studs between you and the underside of your held rock
 local LONG_ROPE = 5000 -- studs
@@ -883,12 +885,25 @@ local function holdRock()
 	handle.AssemblyAngularVelocity = Vector3.zero
 end
 
+local function standingHeight(position)
+	local ignored = {}
+	for _, player in Players:GetPlayers() do
+		if player.Character then table.insert(ignored, player.Character) end
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = ignored
+	local hit = workspace:Raycast(position, Vector3.new(0, -100, 0), params)
+	return hit and hit.Position.Y + 3
+end
+
 -- Places the rock behind the player and moves its front edge towards you at a steady speed.
 local function pushToMe(player, handle, stillWanted)
 	local radius = math.max(handle.Size.X, handle.Size.Z) / 2
 	local deadline
 	local front -- studs left between the rock's front edge and you
 	local last = os.clock()
+	local standing
 
 	while stillWanted() and not (deadline and os.clock() > deadline) do
 		local myRoot, theirRoot = rootOf(LocalPlayer), rootOf(player)
@@ -905,9 +920,14 @@ local function pushToMe(player, handle, stillWanted)
 		front = math.max(front - BRING_SPEED * (now - last), BRING_DISTANCE - 2)
 		last = now
 
+		-- Aims at where they will be once they see the rock, or its round side rolls them off course.
+		local velocity = flat(theirRoot.AssemblyLinearVelocity)
+		local sideways = velocity - away * velocity:Dot(away)
+		away = (offset + sideways * BRING_DELAY).Unit
+		standing = standingHeight(theirRoot.Position) or standing or theirRoot.Position.Y
 		local center = myRoot.Position + away * (front + radius)
 		rockGoal = {
-			cframe = CFrame.new(center.X, theirRoot.Position.Y, center.Z),
+			cframe = CFrame.new(center.X, math.min(theirRoot.Position.Y, standing) - BRING_UNDERCUT, center.Z),
 			velocity = away * -BRING_SPEED,
 		}
 		RunService.Heartbeat:Wait()
