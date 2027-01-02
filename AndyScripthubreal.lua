@@ -15560,6 +15560,10 @@ MainSection:NewKeybind("KeybindText", "KeybindInfo", Enum.KeyCode.LeftAlt, funct
 	Library:ToggleUI()
 end)
 
+MainSection:NewButton("My Pet Rock", "Rock Grabber with rock lock and auto farm", function()
+    loadstring(game:HttpGet("https://raw.githubusercontent.com/Danderdudeonyt/Andy-Scripts/main/My%20pet%20rock.lua"))()
+end)
+
 MainSection:NewButton("Basic Fling gui and tp", "Good script", function()
     loadstring(game:HttpGet("https://raw.githubusercontent.com/sypcerr/scripts/refs/heads/main/UFGUI", true))()
 end)
