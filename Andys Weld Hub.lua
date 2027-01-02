@@ -941,8 +941,23 @@ local function flingAway(player, myRoot, stillWanted, setStatus)
 	return (result or fast and "flung" or "let go of") .. " " .. player.Name
 end
 
+-- Your own character jumps around under them, so the camera looks at them instead. Returns how to undo it.
+local function spectate(player)
+	local camera = workspace.CurrentCamera
+	local before = camera.CameraSubject
+	local theirHumanoid = player.Character:FindFirstChildOfClass("Humanoid")
+	camera.CameraSubject = theirHumanoid
+	return function()
+		-- The game or you may have picked something else to look at in the meantime.
+		local current = workspace.CurrentCamera
+		if current.CameraSubject ~= nil and current.CameraSubject ~= theirHumanoid then return end
+		local mine = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		current.CameraSubject = before and before.Parent and before or mine
+	end
+end
+
 local latestRuns = {} -- per status label, so a run never overwrites what a newer one says there
--- use = { move, setStatus }: move holds on to them until it is done and returns what happened.
+-- use = { move, setStatus, spectate }: move holds on to them until it is done and returns what happened.
 local function lockOnto(player, use)
 	liftRun += 1
 	local run = liftRun
@@ -963,7 +978,7 @@ local function lockOnto(player, use)
 	if not stillWanted() then return end
 
 	busy = true
-	local result, myRoot, home, myHumanoid
+	local result, myRoot, home, myHumanoid, stopSpectating
 	local ok, err = pcall(function()
 		if not leaveSeat() or not rootOf(LocalPlayer) then
 			result = "your character cannot move right now"
@@ -979,6 +994,7 @@ local function lockOnto(player, use)
 		myHumanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 		myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
 		myHumanoid.PlatformStand = true
+		if use.spectate then stopSpectating = spectate(player) end
 		result = use.move(player, myRoot, stillWanted)
 	end)
 
@@ -989,6 +1005,7 @@ local function lockOnto(player, use)
 		if myRoot and myRoot.Parent then lockTo(myRoot, nil) end
 		returnHome(myRoot, home)
 	end)
+	if stopSpectating then stopSpectating() end
 	if myHumanoid then myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end
 	busy = false
 	if not ok or not homeOk then
@@ -1034,6 +1051,7 @@ for _, entry in {
 	local toggle
 	local use = {
 		setStatus = setLiftStatus,
+		spectate = entry[2] == "control",
 		move = function(player, myRoot, stillWanted) return carryPlayer(player, myRoot, entry[2], stillWanted) end,
 	}
 	toggle = LiftSection:CreateToggle({
