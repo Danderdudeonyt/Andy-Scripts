@@ -95,6 +95,7 @@ local SIDE_CAUTION = 0.5 -- how much of a wrong sideways speed one kick corrects
 local MOST_GRIP = 750 -- the most of that
 local AIR_BRAKE = 115 -- studs per second squared towards their walking speed while nothing is under them
 local TURN_TIME = 0.4 -- seconds to believe they walk in another direction than they face
+local AIR_LOSS = 9 -- studs per second the air takes back between two kicks, averaged
 local AIR_FLOOR_TIME = 0.1 -- seconds the mid-air floor is there, and then gone again
 local ELEVATOR_SPEED = 30 -- studs per second
 local LAUNCH_PUSH = 400 -- studs per second squared
@@ -1404,6 +1405,9 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	-- faster without end. So under someone who walks you move backwards at their walking speed.
 	local function pushSideways(wanted, seconds)
 		local change = (wanted - flat(ride.nextSpeed)) * SIDE_CAUTION
+		local lost = wanted - ride.walk
+		if lost.Magnitude > AIR_LOSS then lost = lost.Unit * AIR_LOSS end
+		change += lost
 		local most = MOST_GRIP * seconds
 		if change.Magnitude > most then change = change.Unit * most end
 		local acceleration = change * (1 / seconds)
