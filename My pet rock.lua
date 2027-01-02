@@ -911,12 +911,22 @@ local function pushToMe(player, handle, stillWanted)
 
 	while stillWanted() and not (deadline and os.clock() > deadline) do
 		local myRoot, theirRoot = rootOf(LocalPlayer), rootOf(player)
-		if not myRoot or not theirRoot or not handle:IsDescendantOf(workspace) then return false end
+		if not myRoot or not theirRoot or not handle:IsDescendantOf(workspace) then
+			local complete = waitUntil(1, function()
+				return rootOf(LocalPlayer) and rootOf(player) and handle:IsDescendantOf(workspace)
+			end)
+			if not complete then
+				if not handle:IsDescendantOf(workspace) then return false, "your rock was put away" end
+				return false, rootOf(player) and "you died" or player.Name .. " died or left"
+			end
+			last = os.clock()
+			continue
+		end
 		local offset = flat(theirRoot.Position - myRoot.Position)
 		local distance = offset.Magnitude
 		local velocity = flat(theirRoot.AssemblyLinearVelocity)
 		if distance <= BRING_DISTANCE and velocity.Magnitude <= BRING_SETTLED then return true end
-		if not (distance < BRING_RANGE) then return false end
+		if not (distance < BRING_RANGE) then return false, player.Name .. " is too far away" end
 
 		local now = os.clock()
 		deadline = deadline or now + BRING_TIMEOUT + 2 * distance / BRING_SPEED
@@ -943,7 +953,7 @@ local function pushToMe(player, handle, stillWanted)
 		}
 		RunService.Heartbeat:Wait()
 	end
-	return false
+	return false, stillWanted() and player.Name .. " got stuck on the way" or "stopped"
 end
 
 local function bringPlayers(targets)
@@ -964,7 +974,7 @@ local function bringPlayers(targets)
 
 	busy = true
 	local brought, tried = 0, 0
-	local problem
+	local problem, failure
 	local ok, err = pcall(function()
 		if not waitUntil(1, function() return softened ~= nil end) then
 			problem = "could not take hold of the rock, try again"
@@ -979,7 +989,8 @@ local function bringPlayers(targets)
 			if player.Parent == Players and player ~= LocalPlayer and rootOf(player) then
 				tried += 1
 				setBringStatus("bringing " .. player.Name)
-				if pushToMe(player, handle, stillWanted) then brought += 1 end
+				local arrived, reason = pushToMe(player, handle, stillWanted)
+				if arrived then brought += 1 else failure = reason end
 				rockGoal = nil
 			end
 		end
@@ -992,7 +1003,7 @@ local function bringPlayers(targets)
 	elseif problem then
 		setBringStatus(problem)
 	else
-		setBringStatus(string.format("brought %d of %d", brought, tried))
+		setBringStatus(string.format("brought %d of %d", brought, tried) .. (failure and ", " .. failure or ""))
 	end
 end
 
