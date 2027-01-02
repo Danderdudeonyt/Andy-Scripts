@@ -109,10 +109,11 @@ local R15_SEEN_LATE = 0.42 -- seconds until you see what you did to them
 -- pushing and dropping.
 local R15_FOLLOW = 105 -- studs per second squared for every stud per second you move
 local R15_FOLLOW_GAIN, R15_MOST_FOLLOW = 4, 250 -- per second, studs per second squared
+local R15_FOLLOW_HEIGHT = 0.8 -- studs per second for every stud they are off the wanted height
 -- Any closer to their feet and your body also lifts them by itself, far more the more you outweigh them.
 local R15_FOLLOW_GAP = 0.2 -- studs lower than right under their feet
 local R15_LIFT_GUESS = 20 -- studs per second squared they still rise by themselves. Learned from what they really do
-local R15_MOST_LIFT, R15_LEARN_LIFT = 300, 1 -- studs per second squared, per second
+local R15_MOST_LIFT, R15_LEARN_LIFT = 300, 0.5 -- studs per second squared, per second
 local R15_RUNAWAY = 70 -- studs per second up at which you let go until they come down again
 local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs for the launch
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
@@ -495,7 +496,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 			return
 		end
 		touchingSince = touchingSince or now
-		local up = math.clamp((goal - height) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
+		local up = math.clamp((goal - height) * R15_FOLLOW_HEIGHT, -ELEVATOR_SPEED, ELEVATOR_SPEED)
 		local pull = (wanted + Vector3.new(0, up, 0) - speed) * R15_FOLLOW_GAIN
 		if pull.Magnitude > R15_MOST_FOLLOW then pull = pull.Unit * R15_MOST_FOLLOW end
 		pull = Vector3.new(pull.X, math.max(pull.Y, -workspace.Gravity), pull.Z) -- nothing pulls them down but gravity
