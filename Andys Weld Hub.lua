@@ -74,6 +74,14 @@ local AIR_FLOOR = -3.8 -- studs; close enough to jump from, too far to stand on
 local AIR_FLOOR_TIME = 0.1 -- seconds the mid-air floor is there, and then gone again
 local LID_OFFSET = 2.2 -- studs; overlaps their head, which pushes them back down
 local RETURN_TIME = 0.3 -- seconds you are held still back at your old spot
+-- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
+-- Holding on is what makes them faster: about 350000 studs per second more every second.
+local FLING_SPEED = 32000 -- studs per second
+local FLING_HOLD = 10 -- seconds
+local FLING_LOWEST, FLING_STEP = -2.5, 0.4 -- studs; you move around under them, which touches them more often
+local FLING_CIRCLE = 0.5 -- studs
+local FLUNG_SPEED = 2000 -- studs per second at which they count as flung
+local FLING_PATIENCE = 4 -- seconds for the fling to start
 local RENDER_BIND_NAME = "WeldHubTruePosition"
 local CONNECT_GRACE = 30 -- seconds after starting in which scriptnow may still be connecting
 
@@ -663,22 +671,73 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	return (finished or "let go of") .. " " .. player.Name
 end
 
+-- Keeps pushing after they are out of sight: the lock still works, you just cannot see them any more.
+local function flingAway(player, myRoot, stillWanted, setStatus)
+	local theirRoot = rootOf(player)
+	local fit = fitTo(theirRoot, myRoot)
+	local started, frame = os.clock(), 0
+	local result, fast
+	local offset = CFrame.new()
+
+	local function hold()
+		if not myRoot.Parent then return end
+		frame += 1
+		local height = FLING_LOWEST + frame % 4 * FLING_STEP + fit.under
+		offset = CFrame.new(math.sin(frame) * FLING_CIRCLE, height, math.cos(frame) * FLING_CIRCLE)
+			* CFrame.Angles(-math.pi / 2, 0, 0)
+		myRoot.CFrame = offset
+		myRoot.AssemblyLinearVelocity = Vector3.new(0, FLING_SPEED, 0)
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+		lockTo(myRoot, theirRoot)
+	end
+	local function showTruePosition()
+		if myRoot.Parent then myRoot.CFrame = theirRoot.CFrame * offset end
+	end
+
+	setStatus("flinging " .. player.Name)
+	RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Camera.Value - 10, showTruePosition)
+	local beforePhysics = RunService.Stepped:Connect(hold)
+	local afterPhysics = RunService.Heartbeat:Connect(hold)
+	while stillWanted() and not result and rootOf(LocalPlayer) == myRoot do
+		task.wait()
+		local root = rootOf(player)
+		if theirRoot.Parent and theirRoot.AssemblyLinearVelocity.Magnitude > FLUNG_SPEED and not fast then
+			fast = true
+			setStatus("flung, still speeding up " .. player.Name)
+		end
+		if theirRoot.Parent and theirRoot:IsGrounded() then
+			result = "cannot fling a seated player:"
+		elseif player.Parent ~= Players or (root and root ~= theirRoot) or (not root and not fast) then
+			result = fast and "flung" or "lost"
+		elseif not fast and os.clock() - started > FLING_PATIENCE then
+			result = "could not move"
+		elseif os.clock() - started > FLING_HOLD then
+			result = "flung"
+		end
+	end
+	RunService:UnbindFromRenderStep(RENDER_BIND_NAME)
+	beforePhysics:Disconnect()
+	afterPhysics:Disconnect()
+	return (result or fast and "flung" or "let go of") .. " " .. player.Name
+end
+
 local latestLift
-local function liftPlayer(player, mode)
+-- use = { move, setStatus }: move holds on to them until it is done and returns what happened.
+local function lockOnto(player, use)
 	liftRun += 1
 	local run = liftRun
 	latestLift = run
 	local function stillWanted() return running() and liftRun == run end
 	if not player then
-		setLiftStatus("pick a player first")
+		use.setStatus("pick a player first")
 		return
 	end
 	if type(sethiddenproperty) ~= "function" then
-		setLiftStatus("your executor cannot do this")
+		use.setStatus("your executor cannot do this")
 		return
 	end
 	if not waitUntil(5, function() return not busy or not stillWanted() end) then
-		setLiftStatus("still returning you, try again")
+		use.setStatus("still returning you, try again")
 		return
 	end
 	if not stillWanted() then return end
@@ -700,7 +759,7 @@ local function liftPlayer(player, mode)
 		myHumanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 		myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
 		myHumanoid.PlatformStand = true
-		result = carryPlayer(player, myRoot, mode, stillWanted)
+		result = use.move(player, myRoot, stillWanted)
 	end)
 
 	if myHumanoid then
@@ -716,14 +775,14 @@ local function liftPlayer(player, mode)
 		warn("[Andys Weld Hub]: " .. tostring(ok and homeError or err))
 		result = "error, see console"
 	end
-	if latestLift == run then setLiftStatus(result) end
+	if latestLift == run then use.setStatus(result) end
 end
 
 local LiftTarget = LiftSection:CreateDropdown({ Name = "Player to lift", Players = true })
 local liftToggles = {}
 local activeLift -- the toggle that is on; only one player can be lifted at a time
 
-local function switchLift(toggle, mode, on)
+local function switchLift(toggle, target, use, on)
 	if not on then
 		if activeLift and activeLift.toggle == toggle then
 			activeLift = nil
@@ -736,7 +795,7 @@ local function switchLift(toggle, mode, on)
 	for _, other in liftToggles do
 		if other ~= toggle then other:Set(false, true) end
 	end
-	liftPlayer(LiftTarget:Get(), mode)
+	lockOnto(target:Get(), use)
 	-- It ended by itself: lost, seated or nobody picked.
 	if activeLift == lift then
 		activeLift = nil
@@ -753,9 +812,13 @@ for _, entry in {
 	{ "No jump", "noJump" },
 } do
 	local toggle
+	local use = {
+		setStatus = setLiftStatus,
+		move = function(player, myRoot, stillWanted) return carryPlayer(player, myRoot, entry[2], stillWanted) end,
+	}
 	toggle = LiftSection:CreateToggle({
 		Name = entry[1],
-		Callback = function(on) task.spawn(switchLift, toggle, entry[2], on) end,
+		Callback = function(on) task.spawn(switchLift, toggle, LiftTarget, use, on) end,
 	})
 	table.insert(liftToggles, toggle)
 end
@@ -776,6 +839,27 @@ LaunchPower = LiftSection:CreateSlider({
 	Flag = "LaunchPower",
 })
 LiftStatus = LiftSection:CreateLabel("Player lift: locks your character to them")
+
+do
+	local FlingSection = LiftTab:CreateSection("Mega fling")
+	local FlingStatus
+	local function setFlingStatus(text)
+		if running() then FlingStatus:SetText("Mega fling: " .. text) end
+	end
+	local FlingTarget = FlingSection:CreateDropdown({ Name = "Player to fling", Players = true })
+	local use = {
+		setStatus = setFlingStatus,
+		move = function(player, myRoot, stillWanted) return flingAway(player, myRoot, stillWanted, setFlingStatus) end,
+	}
+	local toggle
+	toggle = FlingSection:CreateToggle({
+		Name = "Mega fling",
+		Description = "Up to 10 seconds, then you are back",
+		Callback = function(on) task.spawn(switchLift, toggle, FlingTarget, use, on) end,
+	})
+	table.insert(liftToggles, toggle)
+	FlingStatus = FlingSection:CreateLabel("Mega fling: sends them so far away the map is gone")
+end
 
 Window:CreateTab({ Name = "Settings", Icon = "settings" }):CreateSettingsSection()
 Window:LoadConfig()
