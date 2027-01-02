@@ -67,6 +67,7 @@ local BRING_SETTLED = 25 -- studs per second; faster than this they are still sl
 local BRING_RANGE = 2000 -- studs
 local OVERHEAD_GAP = 70 -- studs between you and the underside of your held rock
 local OVERHEAD_PAUSE = 0.5 -- seconds the rock hangs overhead first, so other players see it leave your hand
+local STOW_SETTLE = 0.7 -- seconds your rock has to stay away before a grab is over
 local LONG_ROPE = 5000 -- studs
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
 
@@ -1014,8 +1015,20 @@ local function putRockAway(pressedWalk)
 	if pressedWalk and heldRockHandle(LocalPlayer) and pressRockButton("CARRY") then
 		waitUntil(2, function() return myLeashedRock() == nil end)
 	end
+	-- CARRY also makes the server hand you the rock, sometimes just after it was put away.
+	local awaySince
+	local stayedAway = waitUntil(4, function()
+		if heldRockHandle(LocalPlayer) then
+			awaySince = nil
+			stowMyRock()
+		else
+			awaySince = awaySince or os.clock()
+		end
+		return awaySince ~= nil and os.clock() - awaySince >= STOW_SETTLE
+	end)
 	stowMyRock()
 	holdingRock = false
+	return stayedAway
 end
 
 local function bringPlayers(targets)
@@ -1051,12 +1064,14 @@ local function bringPlayers(targets)
 		end
 	end)
 	rockGoal = nil
-	local putAway, putAwayError = pcall(putRockAway, pressedWalk)
+	local putAway, stayedAway = pcall(putRockAway, pressedWalk)
 	holdingRock = false
 	busy = false
 	if not ok or not putAway then
-		warn("[Rock Grabber] player grab: " .. tostring(ok and putAwayError or err))
+		warn("[Rock Grabber] player grab: " .. tostring(ok and stayedAway or err))
 		setBringStatus("error, see console")
+	elseif not stayedAway then
+		setBringStatus("YOUR ROCK IS STILL OUT, put it away")
 	elseif problem then
 		setBringStatus(problem)
 	else
