@@ -79,6 +79,13 @@ local BRING_LEAD = 0.8 -- seconds the rock may be ahead of a player who is movin
 local BRING_SLIP = 15 -- studs they may lag beyond that
 local BRING_SETTLED = 25 -- studs per second; faster than this they are still sliding past you
 local BRING_RANGE = 2000 -- studs
+local PRESS_GAP = 45 -- studs between a player's middle and the underside of the rock before it comes down
+local PRESS_HOVER = 1.5 -- seconds the rock hangs over them first, so they see it there before it moves
+local PRESS_SPEED = 40 -- studs per second
+local PRESS_DEPTH = 25 -- studs the underside goes below the ground
+local PRESS_THROUGH = 8 -- studs below standing height at which a player counts as pressed through
+local PRESS_HOLD = 1 -- seconds the rock stays down, because they see it late
+local PRESS_TRIES = 3
 local OVERHEAD_GAP = 70 -- studs between you and the underside of your held rock
 local OVERHEAD_PAUSE = 0.5 -- seconds the rock hangs overhead first, so other players see it leave your hand
 local STOW_SETTLE = 0.7 -- seconds your rock has to stay away before a grab is over
@@ -1073,23 +1080,25 @@ local function putRockAway(pressedWalk)
 	return stayedAway
 end
 
-local function bringPlayers(targets)
+-- use = { setStatus, doing, done, move }: move takes the rock to one player and tells whether it worked.
+-- There is only one rock, so starting anything new with it stops what it was doing.
+local function useRock(use, targets)
 	bringRun += 1
 	local run = bringRun
 	local function stillWanted() return running() and bringRun == run end
 
 	if not waitUntil(5, function() return not busy end) then
-		setBringStatus("busy with a rock, try again")
+		use.setStatus("busy with a rock, try again")
 		return
 	end
 	if not stillWanted() then return end
 
 	busy = true
 	holdingRock = true
-	local brought, tried = 0, 0
+	local worked, tried = 0, 0
 	local problem, failure
 	local pressedWalk = false
-	setBringStatus("taking your rock out")
+	use.setStatus("taking your rock out")
 	local ok, err = pcall(function()
 		local handle
 		handle, problem, pressedWalk = takeOutRock()
@@ -1098,9 +1107,9 @@ local function bringPlayers(targets)
 			if not stillWanted() or not handle:IsDescendantOf(workspace) then break end
 			if player.Parent == Players and player ~= LocalPlayer and rootOf(player) then
 				tried += 1
-				setBringStatus("bringing " .. player.Name)
-				local arrived, reason = pushToMe(player, handle, stillWanted)
-				if arrived then brought += 1 else failure = reason end
+				use.setStatus(use.doing .. " " .. player.Name)
+				local arrived, reason = use.move(player, handle, stillWanted)
+				if arrived then worked += 1 else failure = reason end
 				rockGoal = nil
 			end
 		end
@@ -1110,15 +1119,19 @@ local function bringPlayers(targets)
 	holdingRock = false
 	busy = false
 	if not ok or not putAway then
-		warn("[Rock Grabber] player grab: " .. tostring(ok and stayedAway or err))
-		setBringStatus("error, see console")
+		warn("[Rock Grabber] " .. use.doing .. ": " .. tostring(ok and stayedAway or err))
+		use.setStatus("error, see console")
 	elseif not stayedAway then
-		setBringStatus("YOUR ROCK IS STILL OUT, put it away")
+		use.setStatus("YOUR ROCK IS STILL OUT, put it away")
 	elseif problem then
-		setBringStatus(problem)
+		use.setStatus(problem)
 	else
-		setBringStatus(string.format("brought %d of %d", brought, tried) .. (failure and ", " .. failure or ""))
+		use.setStatus(string.format("%s %d of %d", use.done, worked, tried) .. (failure and ", " .. failure or ""))
 	end
+end
+
+local function bringPlayers(targets)
+	useRock({ setStatus = setBringStatus, doing = "bringing", done = "brought", move = pushToMe }, targets)
 end
 
 local function everyoneByDistance()
@@ -1154,6 +1167,77 @@ BringSection:CreateButton({
 BringSection:CreateButton({ Name = "Grab everyone", Callback = function() bringPlayers(everyoneByDistance()) end })
 BringSection:CreateButton({ Name = "Stop", Callback = function() bringRun += 1 end })
 BringStatus = BringSection:CreateLabel("Player grab: takes your rock out, then puts it away")
+
+do
+	local PressSection = FunTab:CreateSection("Hydraulic press")
+	local PressStatus
+	local function setPressStatus(text)
+		if running() then PressStatus:SetText("Press: " .. text) end
+	end
+
+	-- One way down. Returns whether they went through the floor, or nil and the reason if it cannot go on.
+	local function pressOnce(player, handle, stillWanted)
+		local startedPress, last = os.clock(), os.clock()
+		local standing, bottom, downSince
+		while stillWanted() do
+			local theirRoot = rootOf(player)
+			if not handle:IsDescendantOf(workspace) then return nil, "your rock was put away" end
+			if not theirRoot then
+				if downSince or (bottom and standing and bottom < standing) then return true end
+				return nil, player.Name .. " died or left"
+			end
+			local now = os.clock()
+			local position, velocity = theirRoot.Position, flat(theirRoot.AssemblyLinearVelocity)
+			if standing and bottom and position.Y < standing - PRESS_THROUGH then return true end
+
+			local coming = now - startedPress >= PRESS_HOVER
+			if not coming or not standing then
+				standing = standingHeight(position) or standing or position.Y
+				bottom = standing + PRESS_GAP
+			else
+				bottom = math.max(bottom - PRESS_SPEED * (now - last), standing - PRESS_DEPTH)
+				if bottom <= standing - PRESS_DEPTH then
+					downSince = downSince or now
+					if now - downSince >= PRESS_HOLD then return false end
+				end
+			end
+			last = now
+
+			-- Over where they will be once they see the rock.
+			local above = position + velocity * BRING_DELAY
+			rockGoal = {
+				cframe = CFrame.new(above.X, bottom + handle.Size.Y / 2, above.Z),
+				velocity = velocity + Vector3.new(0, coming and not downSince and -PRESS_SPEED or 0, 0),
+			}
+			RunService.Heartbeat:Wait()
+		end
+		return nil, "stopped"
+	end
+
+	local function press(player, handle, stillWanted)
+		for _ = 1, PRESS_TRIES do
+			local through, reason = pressOnce(player, handle, stillWanted)
+			if through then return true end
+			if through == nil then return false, reason end
+		end
+		return false, player.Name .. " slipped out every time"
+	end
+
+	local PressTarget = PressSection:CreateDropdown({ Name = "Player to press", Players = true })
+	PressSection:CreateButton({
+		Name = "Press player",
+		Callback = function()
+			local player = PressTarget:Get()
+			if player then
+				useRock({ setStatus = setPressStatus, doing = "pressing", done = "pressed", move = press }, { player })
+			else
+				setPressStatus("pick a player first")
+			end
+		end,
+	})
+	PressSection:CreateButton({ Name = "Stop pressing", Callback = function() bringRun += 1 end })
+	PressStatus = PressSection:CreateLabel("Press: pushes a player through the floor with your rock")
+end
 
 local PlayerFlingSection = FunTab:CreateSection("Player fling")
 local PlayerFlingStatus
