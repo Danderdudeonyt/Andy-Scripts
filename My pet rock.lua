@@ -6,6 +6,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local StarterGui = game:GetService("StarterGui")
+local StarterPlayer = game:GetService("StarterPlayer")
 local TeleportService = game:GetService("TeleportService")
 local MarketplaceService = game:GetService("MarketplaceService")
 local SoundService = game:GetService("SoundService")
@@ -31,6 +32,13 @@ local PROMPT_CONFIRM = 1 -- seconds an automatic grab waits for the steal prompt
 local PROMPT_HOLD = 60 -- seconds to wait for an answer to the steal prompt before moving on
 local GRAB_SOUND = "rbxasset://sounds/electronicpingshort.wav"
 local GRAB_SOUND_REPEATS = 3
+local ADMIN_PASS_ID = 982401307 -- ADMIN PACK gamepass, read from the game's pass list (place version 778)
+local ADMIN_SPEED_BONUS = 10 -- the pack's "+10 SPEED" button
+local ADMIN_RECHECK = 300 -- seconds before a player is looked up again, in case they buy the pack mid-game
+local ADMIN_RETRY = 8 -- seconds before repeating a lookup Roblox did not answer
+local ADMIN_SOUND_REPEATS = 7
+local MASS_PULL_WINDOW = 1 -- seconds
+local MASS_PULL_MINIMUM = 4 -- rocks pulled out inside the window before it counts as "PULL OUT ALL"
 local FLING_VISIT = 0.5 -- seconds spent ramming one leashed rock
 local FLING_ROUND = 4 -- rocks per round before returning home
 local FLING_REST = 0.6 -- seconds at home between rounds, which lets grabs and hops run
@@ -212,12 +220,13 @@ local function promptOpened(player)
 	return LocalPlayer:GetAttribute("Target") == player.Name
 end
 
-local function playGrabSound()
+local function playPings(count, pitch)
 	task.spawn(function()
-		for _ = 1, GRAB_SOUND_REPEATS do
+		for _ = 1, count do
 			local sound = Instance.new("Sound")
 			sound.SoundId = GRAB_SOUND
 			sound.Volume = 2
+			sound.PlaybackSpeed = pitch
 			sound.Parent = SoundService
 			sound:Play()
 			task.delay(2, function() sound:Destroy() end)
@@ -229,7 +238,7 @@ end
 local function announceGrab(player, rockAge)
 	openPrompt = { player = player, at = os.clock() }
 	if farmTargets[player] then farmFinished[player] = true end
-	playGrabSound()
+	playPings(GRAB_SOUND_REPEATS, 1)
 	SN:Notify({
 		Title = "Rock grabbed",
 		Content = string.format("%s, %s. Confirm or cancel the steal prompt.", player.Name, formatAge(rockAge)),
@@ -764,6 +773,164 @@ FunSection:CreateToggle({
 })
 FlingStatus = FunSection:CreateLabel("Fling: off")
 
+local AdminTab = Window:CreateTab({ Name = "Admin alert", Icon = "shield" })
+local AdminSection = AdminTab:CreateSection("Players who can steal every rock")
+local AdminToggle = AdminSection:CreateToggle({
+	Name = "Admin alert",
+	Description = "Warns when an ADMIN PACK owner is here",
+	Default = true,
+	Flag = "AdminAlert",
+})
+local AdminStatus = AdminSection:CreateLabel("Admins: checking")
+local AdminList = AdminSection:CreateParagraph({ Title = "Details", Content = "Checking players" })
+
+local adminChecks = {} -- player -> { result = "owner" | "clear" | "private" | nil, nextAt }
+local adminWarned = {}
+local speedWarned = {}
+local wasHolding = {}
+local recentPulls = {}
+local lastMassPull = -math.huge
+
+local function adminAlert(title, content)
+	playPings(ADMIN_SOUND_REPEATS, 0.6)
+	warn("[Rock Grabber] " .. title .. ": " .. content)
+	SN:Notify({ Title = title, Content = content, Duration = 20 })
+end
+
+-- UserOwnsGamePassAsync only answers for the local player, so other players go through the inventory API.
+-- It answers 403 for a private inventory, which is not the same as "does not own it".
+local function lookUpAdmin(player)
+	local ok, response = pcall(request, {
+		Url = string.format("https://inventory.roblox.com/v1/users/%d/items/GamePass/%d/is-owned", player.UserId, ADMIN_PASS_ID),
+		Method = "GET",
+	})
+	if not ok or type(response) ~= "table" then return nil end
+	if response.StatusCode == 403 then return "private" end
+	if response.StatusCode ~= 200 then return nil end
+	local body = string.lower(tostring(response.Body))
+	if string.find(body, "true", 1, true) then return "owner" end
+	if string.find(body, "false", 1, true) then return "clear" end
+	return nil
+end
+
+local function checkNextAdmin()
+	for _, player in Players:GetPlayers() do
+		local check = adminChecks[player]
+		if player == LocalPlayer or (check and os.clock() < check.nextAt) then continue end
+
+		local result = lookUpAdmin(player)
+		if player.Parent ~= Players then return end
+		adminChecks[player] = {
+			result = result or (check and check.result),
+			nextAt = os.clock() + (result and ADMIN_RECHECK or ADMIN_RETRY),
+		}
+		if result == "owner" and not adminWarned[player] then
+			adminWarned[player] = true
+			adminAlert("ADMIN IN SERVER", player.Name .. " owns the ADMIN PACK and can steal every rock.")
+		end
+		return
+	end
+end
+
+local function watchAdminSpeed()
+	for _, player in Players:GetPlayers() do
+		if player == LocalPlayer or speedWarned[player] or adminWarned[player] then continue end
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local check = adminChecks[player]
+		if humanoid and humanoid.WalkSpeed >= StarterPlayer.CharacterWalkSpeed + ADMIN_SPEED_BONUS
+			and not (check and check.result == "clear") then
+			speedWarned[player] = true
+			adminAlert("Possible admin", player.Name .. " has the admin speed boost, or a speed item.")
+		end
+	end
+end
+
+local function watchMassPull()
+	local now = os.clock()
+	local stowed = 0
+	for _, player in Players:GetPlayers() do
+		if player == LocalPlayer then continue end
+		local holding = heldRockHandle(player) ~= nil
+		if holding and wasHolding[player] == false then table.insert(recentPulls, now) end
+		if not holding then stowed += 1 end
+		wasHolding[player] = holding
+	end
+	for index = #recentPulls, 1, -1 do
+		if now - recentPulls[index] > MASS_PULL_WINDOW then table.remove(recentPulls, index) end
+	end
+	if #recentPulls >= MASS_PULL_MINIMUM and #recentPulls > stowed and now - lastMassPull > 15 then
+		lastMassPull = now
+		adminAlert("PULL OUT ALL used", "Rocks were pulled out all at once. An admin is probably here.")
+	end
+end
+
+local function showAdmins()
+	local names = { owner = {}, private = {}, pending = {}, fast = {} }
+	for _, player in Players:GetPlayers() do
+		if player == LocalPlayer then continue end
+		local check = adminChecks[player]
+		local group = names[check and check.result or "pending"]
+		if group then table.insert(group, player.Name) end
+		if speedWarned[player] and not adminWarned[player] then table.insert(names.fast, player.Name) end
+	end
+	if #names.owner > 0 then
+		AdminStatus:SetText("ADMIN HERE: " .. table.concat(names.owner, ", "), Color3.fromRGB(255, 70, 70))
+	else
+		AdminStatus:SetText("Admins: none confirmed", nil)
+	end
+	local lines = {}
+	if #names.fast > 0 then table.insert(lines, "Possible admin (speed): " .. table.concat(names.fast, ", ")) end
+	if #names.private > 0 then table.insert(lines, "Can't check (private inventory): " .. table.concat(names.private, ", ")) end
+	if #names.pending > 0 then table.insert(lines, "Still checking: " .. table.concat(names.pending, ", ")) end
+	AdminList:SetContent(#lines > 0 and table.concat(lines, "\n") or "Everyone here was checked and is clear.")
+end
+
+local function forgetLeavers()
+	for _, tracked in { adminChecks, adminWarned, speedWarned, wasHolding } do
+		for player in tracked do
+			if player.Parent ~= Players then
+				if tracked == adminWarned and AdminToggle:Get() then
+					SN:Notify({ Title = "Admin left", Content = player.Name .. " left the server.", Duration = 8 })
+				end
+				tracked[player] = nil
+			end
+		end
+	end
+end
+
+local function adminLoop(interval, step)
+	task.spawn(function()
+		local warned = false
+		while running() do
+			if AdminToggle:Get() then
+				local ok, err = pcall(step)
+				if not ok and not warned then
+					warned = true
+					warn("[Rock Grabber] admin alert: " .. tostring(err))
+				end
+			end
+			task.wait(interval)
+		end
+	end)
+end
+
+local function startAdminAlert()
+	if type(request) == "function" then
+		adminLoop(0.3, checkNextAdmin)
+	else
+		warn("[Rock Grabber] no request function, so admin ownership cannot be checked")
+	end
+	adminLoop(0.2, function()
+		watchMassPull()
+		watchAdminSpeed()
+	end)
+	adminLoop(1, function()
+		forgetLeavers()
+		showAdmins()
+	end)
+end
+
 local List = Tab:CreateSection("Players (oldest rock first)")
 
 local function sortedPlayers()
@@ -865,4 +1032,5 @@ task.spawn(function()
 end)
 
 Window:LoadConfig()
+startAdminAlert()
 if resumeFarm then FarmToggle:Set(true) end
