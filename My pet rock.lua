@@ -94,7 +94,7 @@ local SWEEPS = {
 	steer = { height = -3.25, reach = 4, speed = 32, contact = 0.04, rest = 0.13 }, -- softer, so more of it goes sideways
 	launch = { height = -2.7, reach = 3, speed = 95, contact = 0.05, rest = 0.2 }, -- shorter is slower, which kicks harder
 	-- The ground swallows a quick sweep, so this one stops under them for a moment.
-	liftOff = { height = -3.1, reach = 4, speed = 30, contact = 0.07, rest = 0.14, stop = 0.07 },
+	liftOff = { height = -3.1, reach = 4, speed = 50, contact = 0.07, rest = 0.14, stop = 0.07 },
 }
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second the floor moves under their feet
 local SIDE_CAUTION = 0.6 -- how much of a wrong sideways speed one kick corrects
@@ -114,7 +114,7 @@ local LAUNCH_TIMEOUT = 5 -- seconds
 local LAUNCHED_HEIGHT = 15 -- studs
 local JUMP_SPEED = 15 -- studs per second up at which they count as jumping
 local CONTROL_SPEED = 30
-local CONTROL_CLEARANCE = 12 -- studs off the ground to start from
+local CONTROL_CLEARANCE = 20 -- studs off the ground to start from
 local AIR_FLOOR = -3.8 -- studs; close enough to jump from, too far to stand on
 local LID_OFFSET = 2.2 -- studs; overlaps their head, which pushes them back down
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
@@ -1395,10 +1395,23 @@ local LIFT_MODES = {
 	end,
 }
 
+-- How high they stand, even if they are in the middle of a jump.
+local function standingHeight(root)
+	local characters = {}
+	for _, player in Players:GetPlayers() do
+		if player.Character then table.insert(characters, player.Character) end
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = characters
+	local floor = workspace:Raycast(root.Position, Vector3.new(0, -30, 0), params)
+	return floor and math.min(root.Position.Y, floor.Position.Y + 3) or root.Position.Y
+end
+
 local function carryPlayer(player, myRoot, mode, stillWanted)
 	local theirRoot = rootOf(player)
 	local theirHumanoid = player.Character:FindFirstChildOfClass("Humanoid")
-	local ride = { startHeight = theirRoot.Position.Y, startedAt = os.clock() }
+	local ride = { startHeight = standingHeight(theirRoot), startedAt = os.clock() }
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local side = 1
 	-- Where they are right now, which you only see liftDelay later. It is calculated from your kicks and
@@ -1428,7 +1441,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		place(sweep.height, stopped and 0 or side * sweep.reach)
 	end
 
-	function ride:onGround() return self.theirHeight < self.startHeight + 3 and self.theirSpeed.Y < 10 end
+	function ride:onGround() return self.theirHeight < self.startHeight + 2 and math.abs(self.theirSpeed.Y) < 10 end
 
 	-- Every third kick is one for the ground as long as you see them on it: you see them leave it late.
 	function ride:liftOffOr(sweep)
