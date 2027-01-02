@@ -68,7 +68,6 @@ local ROCKET_OVERLAP = 1.5 -- studs you push up into them; measured to throw the
 local OUT_OF_SIGHT = 1000 -- studs
 local LAUNCH_PUSH = 400 -- studs per second squared
 local JUMP_SPEED = 30 -- studs per second up at which they count as jumping
-local CONTROL_SPEED = 30
 local CONTROL_CLEARANCE = 12 -- studs off the ground to start from
 local AIR_FLOOR = -3.8 -- studs; close enough to jump from, too far to stand on
 local AIR_FLOOR_TIME = 0.1 -- seconds the mid-air floor is there, and then gone again
@@ -81,22 +80,21 @@ local R15_RISE = 27.2 -- studs per second up for every stud you are closer than 
 local R15_REST = 0.01 -- studs closer than your body's thickness, so they never lose their floor
 -- To move them you lean from under their feet up against their hip and push. That also lifts them, so every push is
 -- followed by a short drop. Pushing and dropping take turns while you steer.
-local R15_PUSH_TIME, R15_DROP_TIME = 0.2, 0.4 -- seconds
+local R15_PUSH_TIME = 0.2 -- seconds
+local R15_PUSH_LIFT = 45 -- studs per second up that a push gives them
 -- Studs per second they gain in a push for every stud per second of yours, against their sides and front or back.
 local R15_SIDE_GAIN, R15_FRONT_GAIN = 13, 9
 local R15_MOST_PUSH = 8 -- studs per second
 local R15_PRESS, R15_REACH = 0.1, -0.03 -- studs you lean into their hip, and reach above it
 -- Pushes slowly turn them. Turning yourself a little the other way turns them back.
 local R15_TURN_BACK, R15_MOST_TURN = 0.4, math.rad(8) -- radians per radian they are off, radians
-local R15_AIM = 3 -- pushes aim at this many times the wanted speed, because every drop stops them
-local R15_TOO_FAST = 5 -- times the wanted speed before you stop them dead
-local R15_DROP_PER_STUD = 0.03 -- seconds more drop for every stud they are too high
-local R15_LEAST_DROP, R15_MOST_DROP = 0.1, 0.65 -- seconds
+local R15_AIM = 1.2 -- pushes aim at this many times the wanted speed, because the air slows them down
+local R15_TOO_FAST = 30 -- studs per second more than wanted before you stop them dead
+local R15_LEAST_DROP, R15_MOST_DROP = 0.1, 0.8 -- seconds
+local R15_TOO_LOW = 7 -- studs below the wanted height where you lift them before pushing. Pushed on the ground they shoot off
 -- They only ever rise on you, so going down is letting them drop and catching them again.
 local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you let them drop
-local R15_SINK_DROP, R15_SINK_CATCH = 0.15, 0.12 -- seconds
--- Near the wanted height one drop is enough, so you wait to see it before the next one.
-local R15_FAR, R15_NEAR_CATCH = 8, 0.45 -- studs, seconds
+local R15_MOST_FALL = 60 -- studs per second
 local R15_SEEN_LATE = 0.3 -- seconds until you see what you did to them
 -- A floor only carries players who weigh less than it. Those follow your speed, so you ride them smoothly instead of
 -- pushing and dropping.
@@ -126,7 +124,7 @@ environment.WeldHubRun = runToken
 local busy = false
 local alive = true
 local liftRun = 0
-local LiftHeight, LaunchPower, FitAvatar
+local LiftHeight, LaunchPower, ControlSpeed, FitAvatar
 
 -- scriptnow sets SNStop when it connects, which can be after this script resumed from a hop. That is not a stop.
 local startedBeforeScriptnow = stopCount == nil
@@ -220,7 +218,7 @@ local function steeringVelocity()
 	if direction.Magnitude > 0.01 then direction = direction.Unit end
 	if UserInputService:IsKeyDown(Enum.KeyCode.Space) then direction += Vector3.new(0, 1, 0) end
 	if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then direction -= Vector3.new(0, 1, 0) end
-	return direction * CONTROL_SPEED
+	return direction * ControlSpeed:Get()
 end
 
 -- While PhysicsRepRootPart is set, the position you send out counts as an offset from that part, so for
@@ -335,20 +333,43 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local startHeight = standingHeight(theirRoot, feet)
 	local goal = startHeight + (mode == "control" and CONTROL_CLEARANCE or 0)
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
-	local sinking, sinkStart = false, 0
+	local sinking = false
+	local did = {} -- what you did to them that you cannot see yet
+	local action = { lift = 0 } -- lift is the speed they go up at, nil while nothing holds them
 	local sent = {} -- speed you gave them that you cannot see yet
 	local lift = R15_LIFT_GUESS
-	local cycleStart, dropTime, leanOffset, leanPush
+	local cycleStart, leanOffset, leanPush, leanAction
 	local startYaw = yawOf(theirRoot.CFrame)
 	local lastText, failure, finished
 
 	local function letDrop()
 		offset, push = CFrame.new(0, -20, 0), Vector3.zero
+		action = {}
+	end
+
+	-- Where they are right now: what you see of them plus everything you did since.
+	local function predict(now, dt)
+		table.insert(did, { at = now, dt = dt, lift = action.lift, gain = action.gain })
+		while did[1].at < now - R15_SEEN_LATE do table.remove(did, 1) end
+		local height, speed = theirRoot.Position.Y, theirRoot.AssemblyLinearVelocity
+		for _, past in did do
+			if past.gain then
+				speed = flat(speed) + past.gain * (past.dt / R15_PUSH_TIME) + Vector3.new(0, past.lift, 0)
+			elseif past.lift then
+				speed = Vector3.new(0, past.lift, 0)
+			else
+				speed -= Vector3.new(0, workspace.Gravity * past.dt, 0)
+			end
+			height += speed.Y * past.dt
+			if height < startHeight and speed.Y < 0 then height, speed = startHeight, flat(speed) end
+		end
+		return height, speed
 	end
 
 	local function lie(up)
 		offset = CFrame.new(0, rest + math.max(up, 0) / R15_RISE, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
 		push = Vector3.zero
+		action = { lift = math.max(up, 0) }
 		cycleStart = nil
 	end
 
@@ -363,34 +384,35 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		return CFrame.fromMatrix(hip - along * (myRoot.Size.Y / 2 - R15_REACH) - outward * myRoot.Size.X / 2, outward, along, outward:Cross(along))
 	end
 
-	local function shove(wanted, height, now)
-		if not cycleStart or now - cycleStart >= R15_PUSH_TIME + dropTime then
-			cycleStart = now
-			dropTime = math.clamp(R15_DROP_TIME + (height - goal) * R15_DROP_PER_STUD, R15_LEAST_DROP, R15_MOST_DROP)
-			local seen = flat(theirRoot.AssemblyLinearVelocity)
-			if seen.Magnitude > wanted.Magnitude * R15_TOO_FAST then
-				leanOffset, leanPush = CFrame.new(0, rest, 0) * CFrame.Angles(-math.pi / 2, 0, 0), Vector3.zero
-			else
-				-- You can only push squarely against one of their four sides, so take the one that helps most.
-				local yaw = yawOf(theirRoot.CFrame)
-				local turned = (startYaw - yaw + math.pi) % (2 * math.pi) - math.pi
-				local facing = CFrame.Angles(0, yaw, 0)
-				local left = facing:VectorToObjectSpace(wanted * R15_AIM - seen)
-				-- Fast enough: lean the same way without pushing, so they glide on.
-				local gliding = left:Dot(facing:VectorToObjectSpace(wanted)) <= 0
-				if gliding then left = facing:VectorToObjectSpace(wanted) end
-				local sideways = math.abs(left.X) > math.abs(left.Z)
-				local direction = sideways and Vector3.new(left.X > 0 and 1 or -1, 0, 0)
-					or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
-				local gain = sideways and R15_SIDE_GAIN or R15_FRONT_GAIN
-				local speed = gliding and 0 or math.min(left:Dot(direction) / gain, R15_MOST_PUSH)
-				local turn = math.clamp(turned * R15_TURN_BACK, -R15_MOST_TURN, R15_MOST_TURN)
-				leanOffset = CFrame.Angles(0, turn, 0) * leanAgainst(direction)
-				leanPush = direction * speed - Vector3.new(0, 10, 0)
+	local function shove(wanted, height, speed, now)
+		local since = cycleStart and now - cycleStart - R15_PUSH_TIME
+		if not since or since > R15_MOST_DROP or (since > R15_LEAST_DROP and speed.Y < 0 and height <= goal) then
+			local moving = flat(speed)
+			if height < goal - R15_TOO_LOW or moving.Magnitude > wanted.Magnitude + R15_TOO_FAST then
+				lie(math.clamp((goal - height) * 1.5, 0, ELEVATOR_SPEED))
+				return
 			end
+			cycleStart, since = now, -R15_PUSH_TIME
+			-- You can only push squarely against one of their four sides, so take the one that helps most.
+			local yaw = yawOf(theirRoot.CFrame)
+			local turned = (startYaw - yaw + math.pi) % (2 * math.pi) - math.pi
+			local facing = CFrame.Angles(0, yaw, 0)
+			local left = facing:VectorToObjectSpace(wanted * R15_AIM - moving)
+			-- Fast enough: lean the same way without pushing, so they glide on.
+			local gliding = left:Dot(facing:VectorToObjectSpace(wanted)) <= 0
+			if gliding then left = facing:VectorToObjectSpace(wanted) end
+			local sideways = math.abs(left.X) > math.abs(left.Z)
+			local direction = sideways and Vector3.new(left.X > 0 and 1 or -1, 0, 0)
+				or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
+			local gain = sideways and R15_SIDE_GAIN or R15_FRONT_GAIN
+			local pushSpeed = gliding and 0 or math.min(left:Dot(direction) / gain, R15_MOST_PUSH)
+			local turn = math.clamp(turned * R15_TURN_BACK, -R15_MOST_TURN, R15_MOST_TURN)
+			leanOffset = CFrame.Angles(0, turn, 0) * leanAgainst(direction)
+			leanPush = direction * pushSpeed - Vector3.new(0, 10, 0)
+			leanAction = { lift = R15_PUSH_LIFT, gain = facing:VectorToWorldSpace(direction * pushSpeed * gain) }
 		end
-		if now - cycleStart < R15_PUSH_TIME then
-			offset, push = leanOffset, leanPush
+		if since < 0 then
+			offset, push, action = leanOffset, leanPush, leanAction
 		else
 			letDrop()
 		end
@@ -433,18 +455,19 @@ local function carryR15(player, myRoot, mode, stillWanted)
 				goal = math.clamp(goal + steer.Y * dt, height - 30, height + 30)
 				text = "WASD, Space and Ctrl move"
 			end
-			local soon = height + math.clamp(theirRoot.AssemblyLinearVelocity.Y, -60, 60) * R15_SEEN_LATE
-			local up = math.clamp((goal - soon) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
-			sinking = soon > goal + (sinking and 0.3 or R15_TOO_HIGH)
+			local nowHeight, nowSpeed = predict(now, dt)
 			if myRoot.AssemblyMass > theirRoot.AssemblyMass then
 				carryAlong(flat(steer), now, dt)
 			elseif flat(steer).Magnitude > 0 then
-				shove(flat(steer), height, now)
+				shove(flat(steer), nowHeight, nowSpeed, now)
 			else
-				lie(up)
-				local catchTime = soon > goal + R15_FAR and R15_SINK_CATCH or R15_NEAR_CATCH
-				if sinking and now - sinkStart >= R15_SINK_DROP + catchTime then sinkStart = now end
-				if now - sinkStart < R15_SINK_DROP then letDrop() end
+				sinking = nowHeight > goal + (sinking and 0.3 or R15_TOO_HIGH) and nowSpeed.Y > -R15_MOST_FALL
+				if sinking then
+					letDrop()
+					cycleStart = nil
+				else
+					lie(math.clamp((goal - nowHeight) * 1.5, 0, ELEVATOR_SPEED))
+				end
 			end
 		end
 		if text ~= lastText then
@@ -1070,6 +1093,11 @@ LiftHeight = LiftSection:CreateSlider({
 	Name = "Elevator height",
 	Min = 10, Max = 500, Default = 50, Step = 10, Suffix = " studs",
 	Flag = "LiftHeight",
+})
+ControlSpeed = LiftSection:CreateSlider({
+	Name = "Control speed",
+	Min = 5, Max = 40, Default = 15, Step = 1, Suffix = " studs/s",
+	Flag = "ControlSpeed",
 })
 LaunchPower = LiftSection:CreateSlider({
 	Name = "Super jump power",
