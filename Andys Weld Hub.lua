@@ -82,11 +82,16 @@ local R15_REST = 0.03 -- studs closer than your body's thickness, so they never 
 local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs; lower and their sensor feels you
 local R15_UP, R15_SINK = 1.25, 1.4 -- rising speed per speed of yours, and how fast they sink at none
 local R15_PUSH = 60 -- studs per second squared sideways for every stud per second you move
-local R15_SIDE_GAIN, R15_MOST_SIDE = 3, 90 -- per second, studs per second squared
+local R15_SIDE_GAIN, R15_MOST_SIDE = 4, 200 -- per second, studs per second squared
 local R15_TURN = 0.9 -- radians per second you have to spin so that they do not turn
 local R15_TURN_GAIN, R15_MOST_TURN = 1.5, 2 -- per second, radians per second
 local R15_LEARN_TURN = 0.3
-local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you pull them down
+local R15_MOST_TRIM = 3 -- studs per second up or down while inside them; more throws them around
+-- Through their hips you would kick them into a tumble, so you step out in front, up, and then into them.
+local R15_WAY_IN, R15_WAY_STEP = 6, 0.1 -- studs, seconds per step
+-- They only ever rise on you, so going down is letting them drop and catching them again.
+local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you let them drop
+local R15_DROP, R15_CATCH = 0.18, 0.08 -- seconds
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
 -- Holding on is what makes them faster: about 350000 studs per second more every second.
 local FLING_SPEED = 32000 -- studs per second
@@ -319,15 +324,19 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local sent = {} -- what you did to them that you cannot see yet
 	local offset, push, spin = CFrame.new(0, -20, 0), Vector3.zero, Vector3.zero
 	local sinking = false
+	local steeringSince
 	local lastText, failure, finished
 
 	local function lie(up)
 		offset = CFrame.new(0, rest + math.max(up, 0) / R15_RISE, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
 		push, spin = Vector3.zero, Vector3.zero
+		steeringSince = nil
 		table.clear(sent) -- their floor stops them sideways
 	end
 
 	local function stepInside(up, wanted, now, dt)
+		steeringSince = steeringSince or now
+		up = math.clamp(up, -R15_MOST_TRIM, R15_MOST_TRIM)
 		local seen = flat(theirRoot.AssemblyLinearVelocity)
 		local yaw = yawOf(theirRoot.CFrame)
 		for _, past in sent do
@@ -341,6 +350,14 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local turning = math.clamp(off * R15_TURN_GAIN, -R15_MOST_TURN, R15_MOST_TURN)
 		table.insert(sent, { at = now, dt = dt, side = side, turn = turning })
 
+		local steps = (now - steeringSince) / R15_WAY_STEP
+		if steps < 2 then
+			offset = CFrame.new(0, steps < 1 and rest or inside, R15_WAY_IN)
+			push, spin = Vector3.zero, Vector3.zero
+			table.clear(sent)
+			facing = yawOf(theirRoot.CFrame)
+			return
+		end
 		offset = CFrame.new(0, inside, 0)
 		-- What you send counts from where they face.
 		push = CFrame.Angles(0, -yaw, 0):VectorToWorldSpace(side * (1 / R15_PUSH))
@@ -369,7 +386,12 @@ local function carryR15(player, myRoot, mode, stillWanted)
 			end
 			local up = math.clamp((goal - height) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
 			sinking = height > goal + (sinking and 0.3 or R15_TOO_HIGH)
-			if flat(steer).Magnitude > 0 or sinking then stepInside(up, flat(steer), now, dt) else lie(up) end
+			if flat(steer).Magnitude > 0 then
+				stepInside(up, flat(steer), now, dt)
+			else
+				lie(up)
+				if sinking and now % (R15_DROP + R15_CATCH) < R15_DROP then offset = CFrame.new(0, -20, 0) end
+			end
 		end
 		if text ~= lastText then
 			lastText = text
