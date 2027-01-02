@@ -1,7 +1,12 @@
+if not game:IsLoaded() then game.Loaded:Wait() end
+
 local SN = loadstring(game:HttpGet("https://scriptnow.net/ui/v1.luau"))()
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
+local TeleportService = game:GetService("TeleportService")
 local LocalPlayer = Players.LocalPlayer
 
 local FIRST_FIRE_DELAY = 0.05 -- seconds on the rock before the first fire
@@ -11,9 +16,20 @@ local LATE_CONFIRM_TIME = 2 -- seconds to keep watching for a slow server update
 local AGE_JUMP = 10 -- seconds your own rock must gain at once to count as a steal
 local CAMERA_BIND_NAME = "RockGrabberCameraHold"
 
+local SCRIPT_URL = "https://raw.githubusercontent.com/Danderdudeonyt/Andy-Scripts/main/My%20pet%20rock.lua"
+local HOP_FILE = "RockGrabberHop.json"
+local RESUME_WINDOW = 180 -- seconds a hop may take before auto farm no longer resumes by itself
+local JOIN_SETTLE = 6 -- seconds after joining for rock ages to load
+local FARM_RETRY = 4 -- seconds between tries on a farm target that is still holding its rock
+local HOP_DELAY = 3 -- seconds to stay after the last target so a steal can register
+local TELEPORT_TIMEOUT = 25
+local SECONDS_PER_DAY = 86400
+
 local environment = type(getgenv) == "function" and getgenv() or _G
 local runToken = {}
 local stopCount = environment.SNStop
+local startedAt = os.clock()
+local sourceUrl = environment.RockGrabberSource or SCRIPT_URL
 environment.RockGrabberRun = runToken
 
 local busy = false
@@ -23,6 +39,7 @@ local rows = {}
 local order = {}
 local autoEnabled = {}
 local autoDone = {}
+local rockLocked = false
 
 local function running()
 	return alive and environment.RockGrabberRun == runToken and environment.SNStop == stopCount
@@ -32,6 +49,7 @@ local Window = SN:CreateWindow({
 	Title = "Rock Grabber",
 	Subtitle = "Steal time",
 	Size = UDim2.fromOffset(470, 400),
+	AutoSave = true,
 	OnClose = function() alive = false end,
 })
 local Tab = Window:CreateTab({ Name = "Rocks", Icon = "gem" })
@@ -245,6 +263,291 @@ local function grab(player)
 	end
 end
 
+local function hideBackpack()
+	if StarterGui:GetCoreGuiEnabled(Enum.CoreGuiType.Backpack) then
+		environment.RockGrabberHidBackpack = true
+		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, false)
+	end
+end
+
+local function restoreBackpack()
+	if environment.RockGrabberHidBackpack then
+		environment.RockGrabberHidBackpack = nil
+		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, true)
+	end
+end
+
+local function stowMyRock()
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local rock = character and character:FindFirstChild("Rock")
+	if humanoid and rock and rock:IsA("Tool") then humanoid:UnequipTools() end
+end
+
+local LockSection = Tab:CreateSection("My rock")
+LockSection:CreateToggle({
+	Name = "Rock lock",
+	Description = "Keeps your rock put away",
+	Flag = "RockLock",
+	Callback = function(on)
+		rockLocked = on
+		if not on then restoreBackpack() end
+	end,
+})
+
+local lockConnection
+lockConnection = RunService.Heartbeat:Connect(function()
+	if not running() then
+		lockConnection:Disconnect()
+		if rockLocked and environment.RockGrabberRun == runToken then restoreBackpack() end
+		return
+	end
+	if not rockLocked then return end
+	hideBackpack()
+	stowMyRock()
+end)
+
+local farmTargets = {}
+local teleporting = false
+local hopQueued = false
+
+LocalPlayer.OnTeleport:Connect(function(state)
+	teleporting = state ~= Enum.TeleportState.Failed
+end)
+
+local function readHopState()
+	local ok, state = pcall(function()
+		return isfile(HOP_FILE) and HttpService:JSONDecode(readfile(HOP_FILE)) or nil
+	end)
+	state = ok and type(state) == "table" and state or {}
+	return {
+		resumeAt = tonumber(state.resumeAt) or 0,
+		visited = type(state.visited) == "table" and state.visited or {},
+	}
+end
+
+local hopState = readHopState()
+local resumeFarm = os.time() - hopState.resumeAt < RESUME_WINDOW
+
+local function saveHopState(resumeAt)
+	hopState.resumeAt = resumeAt
+	writefile(HOP_FILE, HttpService:JSONEncode(hopState))
+end
+
+if resumeFarm then pcall(saveHopState, 0) end
+
+-- The queued code checks the file itself, so turning auto farm off also cancels an already queued resume.
+local function queueResume()
+	if hopQueued then return end
+	queue_on_teleport(string.format([[
+local ok, state = pcall(function()
+	return game:GetService("HttpService"):JSONDecode(readfile(%q))
+end)
+if ok and os.time() - (tonumber(state.resumeAt) or 0) < %d then
+	getgenv().RockGrabberSource = %q
+	loadstring(game:HttpGet(%q))()
+end
+]], HOP_FILE, RESUME_WINDOW, sourceUrl, sourceUrl))
+	hopQueued = true
+end
+
+local function fetchServers()
+	local url = string.format(
+		"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&excludeFullGames=true&limit=100",
+		game.PlaceId
+	)
+	local page = HttpService:JSONDecode(game:HttpGet(url))
+	assert(type(page.data) == "table", "no server list in the reply")
+	return page.data
+end
+
+local function pickServer(servers)
+	local best, bestVisited
+	for _, server in servers do
+		local playing, maxPlayers = tonumber(server.playing) or 0, tonumber(server.maxPlayers) or 0
+		if server.id and server.id ~= game.JobId and playing > 0 and playing < maxPlayers then
+			local visitedAt = tonumber(hopState.visited[server.id]) or 0
+			if not best or visitedAt < bestVisited or (visitedAt == bestVisited and playing > best.playing) then
+				best, bestVisited = server, visitedAt
+			end
+		end
+	end
+	return best
+end
+
+local function pruneVisited(servers)
+	local listed = {}
+	for _, server in servers do
+		if server.id then listed[server.id] = hopState.visited[server.id] end
+	end
+	hopState.visited = listed
+end
+
+local function releaseTarget(player)
+	local target = farmTargets[player]
+	farmTargets[player] = nil
+	if not target or not target.switchedOn then return end
+	autoEnabled[player] = nil
+	autoDone[player] = nil
+	local row = rows[player]
+	if row then row.toggle:Set(false, true) end
+end
+
+local FarmSection = Tab:CreateSection("Auto farm")
+local MinimumAge, PullOutTime
+local FarmStatus
+
+local function setFarmStatus(text)
+	if running() then FarmStatus:SetText("Farm: " .. text) end
+end
+
+local function farmWait(seconds, active)
+	local deadline = os.clock() + seconds
+	while active() and running() and os.clock() < deadline do task.wait(0.1) end
+	return active() and running()
+end
+
+local function hop(active)
+	setFarmStatus("looking for another server")
+	local ok, servers = pcall(fetchServers)
+	if not ok then
+		warn("[Rock Grabber] server list: " .. tostring(servers))
+		setFarmStatus("server list failed, trying again in 10s")
+		farmWait(10, active)
+		return
+	end
+	if not active() or not running() then return end
+
+	pruneVisited(servers)
+	local server = pickServer(servers)
+	if not server then
+		setFarmStatus("no other open server, trying again in 15s")
+		farmWait(15, active)
+		return
+	end
+
+	hopState.visited[game.JobId] = os.time()
+	hopState.visited[server.id] = os.time()
+	saveHopState(os.time())
+	queueResume()
+	Window:SaveConfig()
+
+	local failure
+	local failed = TeleportService.TeleportInitFailed:Connect(function(player, result)
+		if player == LocalPlayer then failure = result.Name end
+	end)
+	setFarmStatus(string.format("hopping to a server with %d players", server.playing))
+	local sent, err = pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, server.id, LocalPlayer)
+	end)
+	if not sent then failure = tostring(err) end
+
+	local deadline = os.clock() + TELEPORT_TIMEOUT
+	while active() and running() and not failure and os.clock() < deadline do task.wait(0.1) end
+	failed:Disconnect()
+	if not active() or not running() then return end
+
+	teleporting = false
+	warn("[Rock Grabber] hop failed: " .. (failure or "timed out"))
+	setFarmStatus("hop failed, trying another server")
+	farmWait(5, active)
+end
+
+-- Returns how many targets are still worth waiting for, and the most seconds left on any of them.
+local function updateTargets(expired)
+	local minimum = MinimumAge:Get() * SECONDS_PER_DAY
+	local patience = PullOutTime:Get()
+	local now = os.clock()
+
+	for player in farmTargets do
+		local age = ageSeconds(player)
+		if player.Parent ~= Players or not age or age < minimum then releaseTarget(player) end
+	end
+
+	local count, longest = 0, 0
+	for _, player in Players:GetPlayers() do
+		local age = ageSeconds(player)
+		if player == LocalPlayer or expired[player] or not age or age < minimum then continue end
+
+		local target = farmTargets[player]
+		if not target then
+			target = { foundAt = now, triedAt = now, switchedOn = not autoEnabled[player] }
+			farmTargets[player] = target
+			autoEnabled[player] = true
+			local row = rows[player]
+			if row then row.toggle:Set(true, true) end
+		end
+
+		local left = target.foundAt + patience - now
+		if left <= 0 and not busy then
+			expired[player] = true
+			releaseTarget(player)
+			continue
+		end
+		if autoDone[player] and not busy and now - target.triedAt >= FARM_RETRY then
+			target.triedAt = now
+			autoDone[player] = nil
+		end
+		count += 1
+		longest = math.max(longest, left)
+	end
+	return count, longest
+end
+
+local function farm(active)
+	local expired = {}
+	local emptySince
+	while active() and running() do
+		if os.clock() - startedAt < JOIN_SETTLE or not localPlayerReady() then
+			setFarmStatus("waiting for the server to load")
+		else
+			local count, left = updateTargets(expired)
+			if count > 0 then
+				emptySince = nil
+				setFarmStatus(string.format("%d matching rock(s), %ds left", count, math.max(0, math.ceil(left))))
+			else
+				emptySince = emptySince or os.clock()
+				setFarmStatus("no matching rocks here, hopping")
+				if not busy and os.clock() - emptySince >= HOP_DELAY then hop(active) end
+			end
+		end
+		task.wait(0.25)
+	end
+end
+
+local FarmToggle = FarmSection:CreateToggle({
+	Name = "Auto rock farm",
+	Description = "Hops servers until a rock fits",
+	Callback = function(on, active)
+		if not on then
+			for player in farmTargets do releaseTarget(player) end
+			if not teleporting then pcall(saveHopState, 0) end
+			setFarmStatus("off")
+			return
+		end
+		if type(queue_on_teleport) ~= "function" or type(writefile) ~= "function" then
+			setFarmStatus("this executor cannot resume after a hop")
+			return
+		end
+		local ok, err = pcall(farm, active)
+		if not ok then
+			warn("[Rock Grabber] farm: " .. tostring(err))
+			setFarmStatus("error, see console")
+		end
+	end,
+})
+MinimumAge = FarmSection:CreateSlider({
+	Name = "Minimum rock age",
+	Min = 1, Max = 10000, Default = 365, Step = 1, Suffix = " days",
+	Flag = "FarmMinimumAge",
+})
+PullOutTime = FarmSection:CreateSlider({
+	Name = "Wait for pull out",
+	Min = 5, Max = 300, Default = 30, Step = 5, Suffix = "s",
+	Flag = "FarmPullOutTime",
+})
+FarmStatus = FarmSection:CreateLabel("Farm: off")
+
 local List = Tab:CreateSection("Players (oldest rock first)")
 
 local function sortedPlayers()
@@ -342,3 +645,6 @@ task.spawn(function()
 		end
 	end
 end)
+
+Window:LoadConfig()
+if resumeFarm then FarmToggle:Set(true) end
