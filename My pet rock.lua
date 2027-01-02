@@ -63,6 +63,7 @@ local BRING_DELAY = 0.5 -- seconds other players see the rock late
 local BRING_UNDERCUT = 6 -- studs the rock's middle stays below a player's, so it never presses them through the floor
 local BRING_PATIENCE = 1 -- seconds the rock may be ahead of a player before it goes behind them again
 local BRING_SLIP = 15 -- studs they may lag beyond that
+local BRING_SETTLED = 25 -- studs per second; faster than this they are still sliding past you
 local BRING_RANGE = 2000 -- studs
 local OVERHEAD_GAP = 70 -- studs between you and the underside of your held rock
 local LONG_ROPE = 5000 -- studs
@@ -913,12 +914,13 @@ local function pushToMe(player, handle, stillWanted)
 		if not myRoot or not theirRoot or not handle:IsDescendantOf(workspace) then return false end
 		local offset = flat(theirRoot.Position - myRoot.Position)
 		local distance = offset.Magnitude
-		if distance <= BRING_DISTANCE then return true end
+		local velocity = flat(theirRoot.AssemblyLinearVelocity)
+		if distance <= BRING_DISTANCE and velocity.Magnitude <= BRING_SETTLED then return true end
 		if not (distance < BRING_RANGE) then return false end
 
 		local now = os.clock()
 		deadline = deadline or now + BRING_TIMEOUT + 2 * distance / BRING_SPEED
-		local away = offset.Unit
+		local away = distance > 0.1 and offset.Unit or Vector3.xAxis
 		while trail[2] and now - trail[2].time >= BRING_PATIENCE do table.remove(trail, 1) end
 		local leftBehind = trail[1] and now - trail[1].time >= BRING_PATIENCE and distance > trail[1].front + BRING_SLIP
 		if not front or leftBehind or distance < front - BRING_SLIP then
@@ -931,9 +933,8 @@ local function pushToMe(player, handle, stillWanted)
 		last = now
 
 		-- Aims at where they will be once they see the rock, or its round side rolls them off course.
-		local velocity = flat(theirRoot.AssemblyLinearVelocity)
 		local sideways = velocity - away * velocity:Dot(away)
-		away = (offset + sideways * BRING_DELAY).Unit
+		if distance > BRING_DISTANCE then away = (offset + sideways * BRING_DELAY).Unit end
 		standing = standingHeight(theirRoot.Position) or standing or theirRoot.Position.Y
 		local center = myRoot.Position + away * (front + radius)
 		rockGoal = {
