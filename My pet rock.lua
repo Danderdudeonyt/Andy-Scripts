@@ -38,6 +38,12 @@ local ADMIN_RECHECK = 300 -- seconds before a player is looked up again, in case
 local ADMIN_RETRY = 8 -- seconds before repeating a lookup Roblox did not answer
 local ADMIN_SOUND_REPEATS = 7
 local MASS_PULL_WINDOW = 1 -- seconds
+local ADMIN_LOG_FILE = "RockGrabberAdmins.json"
+local INVISIBLE_TIME = 2 -- seconds a whole body must stay invisible, so spawning does not count
+local STEAL_ALL_MINIMUM = 3 -- rocks reset to zero inside the window before it counts as "STEAL ALL"
+local STEAL_ALL_WINDOW = 3 -- seconds
+local STEAL_ALL_SETTLE = 1 -- seconds to wait for the thief's time to go up before naming them
+local YEAR = 365 * 86400
 local MASS_PULL_MINIMUM = 4 -- rocks pulled out inside the window before it counts as "PULL OUT ALL"
 local FLING_VISIT = 0.5 -- seconds spent ramming one leashed rock
 local FLING_ROUND = 4 -- rocks per round before returning home
@@ -783,10 +789,17 @@ local AdminToggle = AdminSection:CreateToggle({
 })
 local AdminStatus = AdminSection:CreateLabel("Admins: checking")
 local AdminList = AdminSection:CreateParagraph({ Title = "Details", Content = "Checking players" })
+local AdminLogSection = AdminTab:CreateSection("Admin log")
+local AdminLogList = AdminLogSection:CreateParagraph({ Title = "Logged players", Content = "Nobody logged yet." })
 
 local adminChecks = {} -- player -> { result = "owner" | "clear" | "private" | nil, nextAt }
-local adminWarned = {}
-local speedWarned = {}
+local adminWarned = {} -- player -> "confirmed" | "suspected"
+local seenSigns = {} -- player -> { sign = true } for this visit
+local invisibleSince = {}
+local rockTotals = {}
+local resets, gains = {}, {}
+local stealDecideAt
+local lastYearAll = -math.huge
 local wasHolding = {}
 local recentPulls = {}
 local lastMassPull = -math.huge
@@ -795,6 +808,75 @@ local function adminAlert(title, content)
 	playPings(ADMIN_SOUND_REPEATS, 0.6)
 	warn("[Rock Grabber] " .. title .. ": " .. content)
 	SN:Notify({ Title = title, Content = content, Duration = 20 })
+end
+
+local adminLog = {} -- user id -> { name, level, signs, lastSeen }
+pcall(function()
+	if isfile(ADMIN_LOG_FILE) then
+		local saved = HttpService:JSONDecode(readfile(ADMIN_LOG_FILE))
+		for id, entry in saved do
+			if type(entry) == "table" and type(entry.name) == "string" and type(entry.signs) == "table" then
+				adminLog[id] = entry
+			end
+		end
+	end
+end)
+
+local function saveAdminLog()
+	local ok, err = pcall(function() writefile(ADMIN_LOG_FILE, HttpService:JSONEncode(adminLog)) end)
+	if not ok then warn("[Rock Grabber] admin log not saved: " .. tostring(err)) end
+end
+
+local function signList(entry)
+	local signs = {}
+	for sign in entry.signs do table.insert(signs, sign) end
+	table.sort(signs)
+	return table.concat(signs, ", ")
+end
+
+-- Logs the player and sounds the alarm, once per sign and visit.
+local function recordSign(player, sign, level, title, content)
+	local signs = seenSigns[player] or {}
+	seenSigns[player] = signs
+	if signs[sign] then return end
+	signs[sign] = true
+
+	local id = tostring(player.UserId)
+	local entry = adminLog[id] or { signs = {}, level = level }
+	entry.name = player.Name
+	entry.signs[sign] = true
+	entry.lastSeen = os.time()
+	if level == "confirmed" then entry.level = level end
+	adminLog[id] = entry
+	saveAdminLog()
+
+	adminWarned[player] = entry.level
+	adminAlert(title, content)
+end
+
+local function warnLoggedAdmins()
+	for _, player in Players:GetPlayers() do
+		local entry = adminLog[tostring(player.UserId)]
+		if player == LocalPlayer or not entry or adminWarned[player] then continue end
+		adminWarned[player] = entry.level
+		adminAlert(
+			entry.level == "confirmed" and "LOGGED ADMIN IN SERVER" or "Logged suspect in server",
+			string.format("%s. Seen before: %s (%s).", player.Name, signList(entry), os.date("%Y-%m-%d", entry.lastSeen))
+		)
+		entry.name = player.Name
+		entry.lastSeen = os.time()
+		saveAdminLog()
+	end
+end
+
+-- A lookup that says "does not own it" outweighs weak signs such as speed, which items can also cause.
+local function clearSuspect(player)
+	local id = tostring(player.UserId)
+	if adminLog[id] and adminLog[id].level ~= "confirmed" then
+		adminLog[id] = nil
+		adminWarned[player] = nil
+		saveAdminLog()
+	end
 end
 
 -- UserOwnsGamePassAsync only answers for the local player, so other players go through the inventory API.
@@ -824,25 +906,133 @@ local function checkNextAdmin()
 			result = result or (check and check.result),
 			nextAt = os.clock() + (result and ADMIN_RECHECK or ADMIN_RETRY),
 		}
-		if result == "owner" and not adminWarned[player] then
-			adminWarned[player] = true
-			adminAlert("ADMIN IN SERVER", player.Name .. " owns the ADMIN PACK and can steal every rock.")
+		if result == "owner" then
+			recordSign(player, "owns ADMIN PACK", "confirmed", "ADMIN IN SERVER",
+				player.Name .. " owns the ADMIN PACK and can steal every rock.")
+		elseif result == "clear" then
+			clearSuspect(player)
 		end
 		return
 	end
 end
 
-local function watchAdminSpeed()
+local function couldBeAdmin(player)
+	local check = adminChecks[player]
+	return player ~= LocalPlayer and (type(request) ~= "function" or (check ~= nil and check.result == "private"))
+end
+
+local function bodyInvisible(character)
+	local parts = 0
+	for _, part in character:GetChildren() do
+		if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+			if part.Transparency < 0.9 then return false end
+			parts += 1
+		end
+	end
+	return parts >= 5
+end
+
+local function watchPerks()
 	for _, player in Players:GetPlayers() do
-		if player == LocalPlayer or speedWarned[player] or adminWarned[player] then continue end
 		local character = player.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		local check = adminChecks[player]
-		if humanoid and humanoid.WalkSpeed >= StarterPlayer.CharacterWalkSpeed + ADMIN_SPEED_BONUS
-			and not (check and check.result == "clear") then
-			speedWarned[player] = true
-			adminAlert("Possible admin", player.Name .. " has the admin speed boost, or a speed item.")
+		if not humanoid or not couldBeAdmin(player) then
+			invisibleSince[player] = nil
+			continue
 		end
+		if humanoid.WalkSpeed >= StarterPlayer.CharacterWalkSpeed + ADMIN_SPEED_BONUS then
+			recordSign(player, "speed boost", "suspected", "Possible admin",
+				player.Name .. " has the admin speed boost, or a speed item.")
+		end
+		if bodyInvisible(character) then
+			invisibleSince[player] = invisibleSince[player] or os.clock()
+			if os.clock() - invisibleSince[player] >= INVISIBLE_TIME then
+				recordSign(player, "went invisible", "suspected", "Possible admin", player.Name .. " went invisible.")
+			end
+		else
+			invisibleSince[player] = nil
+		end
+	end
+end
+
+-- "PULL OUT ALL" and "+1 YEAR ALL" do not show who pressed them, so a name is only logged
+-- when one person in the server could have done it.
+local function serverWideAction(sign, title, content)
+	local suspects, names = {}, {}
+	for _, player in Players:GetPlayers() do
+		if adminWarned[player] == "confirmed" then
+			adminAlert(title, content .. " Likely by " .. player.Name .. ".")
+			return
+		end
+		if player ~= LocalPlayer and not (adminChecks[player] and adminChecks[player].result == "clear") then
+			table.insert(suspects, player)
+			table.insert(names, player.Name)
+		end
+	end
+	if #suspects == 1 then
+		recordSign(suspects[1], sign, "suspected", title, content .. " Likely by " .. names[1] .. ".")
+	else
+		adminAlert(title, content .. (#names > 0 and " Could be: " .. table.concat(names, ", ") or ""))
+	end
+end
+
+local function dropOld(events, now, window)
+	for index = #events, 1, -1 do
+		if now - events[index].at > window then table.remove(events, index) end
+	end
+end
+
+local function nameThief()
+	local lost, gained = 0, {}
+	for _, event in resets do lost += event.amount end
+	for _, event in gains do gained[event.player] = (gained[event.player] or 0) + event.amount end
+	local thief, most = nil, lost * 0.5
+	for player, amount in gained do
+		if amount >= most then thief, most = player, amount end
+	end
+	return thief
+end
+
+local function watchRockTimes()
+	local now = os.clock()
+	for _, player in Players:GetPlayers() do
+		local age = ageSeconds(player)
+		if not age then continue end
+		-- Stolen time waits in AddValue while the game counts it up, so both belong to the total.
+		local add = player:FindFirstChild("AddValue")
+		local total = age + (add and add:IsA("NumberValue") and add.Value or 0)
+		local before = rockTotals[player]
+		rockTotals[player] = total
+		if not before then continue end
+		if before > 30 and total < 5 then
+			table.insert(resets, { at = now, player = player, amount = before })
+		elseif total - before > 30 then
+			table.insert(gains, { at = now, player = player, amount = total - before })
+		end
+	end
+	dropOld(resets, now, STEAL_ALL_WINDOW)
+	dropOld(gains, now, STEAL_ALL_WINDOW)
+
+	if #resets >= STEAL_ALL_MINIMUM and not stealDecideAt then stealDecideAt = now + STEAL_ALL_SETTLE end
+	if stealDecideAt and now >= stealDecideAt then
+		local thief = nameThief()
+		stealDecideAt = nil
+		table.clear(resets)
+		table.clear(gains)
+		if thief == nil then
+			serverWideAction("used STEAL ALL", "STEAL ALL used", "Several rocks were reset at once.")
+		elseif thief ~= LocalPlayer and thief.Parent == Players then
+			recordSign(thief, "used STEAL ALL", "confirmed", "STEAL ALL used", thief.Name .. " just stole several rocks at once.")
+		end
+	end
+
+	local yearGains = 0
+	for _, event in gains do
+		if math.abs(event.amount - YEAR) < YEAR * 0.01 then yearGains += 1 end
+	end
+	if yearGains >= 3 and now - lastYearAll > 15 then
+		lastYearAll = now
+		serverWideAction("used +1 YEAR ALL", "+1 YEAR ALL used", "Several rocks gained a year at once.")
 	end
 end
 
@@ -861,37 +1051,46 @@ local function watchMassPull()
 	end
 	if #recentPulls >= MASS_PULL_MINIMUM and #recentPulls > stowed and now - lastMassPull > 15 then
 		lastMassPull = now
-		adminAlert("PULL OUT ALL used", "Rocks were pulled out all at once. An admin is probably here.")
+		serverWideAction("used PULL OUT ALL", "PULL OUT ALL used", "Rocks were pulled out all at once.")
 	end
 end
 
 local function showAdmins()
-	local names = { owner = {}, private = {}, pending = {}, fast = {} }
+	local names = { confirmed = {}, suspected = {}, private = {}, pending = {} }
 	for _, player in Players:GetPlayers() do
 		if player == LocalPlayer then continue end
 		local check = adminChecks[player]
 		local group = names[check and check.result or "pending"]
 		if group then table.insert(group, player.Name) end
-		if speedWarned[player] and not adminWarned[player] then table.insert(names.fast, player.Name) end
+		if adminWarned[player] then table.insert(names[adminWarned[player]], player.Name) end
 	end
-	if #names.owner > 0 then
-		AdminStatus:SetText("ADMIN HERE: " .. table.concat(names.owner, ", "), Color3.fromRGB(255, 70, 70))
+	if #names.confirmed > 0 then
+		AdminStatus:SetText("ADMIN HERE: " .. table.concat(names.confirmed, ", "), Color3.fromRGB(255, 70, 70))
+	elseif #names.suspected > 0 then
+		AdminStatus:SetText("Possible admin: " .. table.concat(names.suspected, ", "), Color3.fromRGB(255, 170, 60))
 	else
 		AdminStatus:SetText("Admins: none confirmed", nil)
 	end
 	local lines = {}
-	if #names.fast > 0 then table.insert(lines, "Possible admin (speed): " .. table.concat(names.fast, ", ")) end
+	if #names.suspected > 0 then table.insert(lines, "Possible admin: " .. table.concat(names.suspected, ", ")) end
 	if #names.private > 0 then table.insert(lines, "Can't check (private inventory): " .. table.concat(names.private, ", ")) end
 	if #names.pending > 0 then table.insert(lines, "Still checking: " .. table.concat(names.pending, ", ")) end
 	AdminList:SetContent(#lines > 0 and table.concat(lines, "\n") or "Everyone here was checked and is clear.")
+
+	local logged = {}
+	for _, entry in adminLog do
+		table.insert(logged, string.format("%s%s: %s", entry.name, entry.level == "confirmed" and "" or " (suspect)", signList(entry)))
+	end
+	table.sort(logged)
+	AdminLogList:SetContent(#logged > 0 and table.concat(logged, "\n") or "Nobody logged yet.")
 end
 
 local function forgetLeavers()
-	for _, tracked in { adminChecks, adminWarned, speedWarned, wasHolding } do
+	for _, tracked in { adminChecks, adminWarned, seenSigns, invisibleSince, rockTotals, wasHolding } do
 		for player in tracked do
 			if player.Parent ~= Players then
 				if tracked == adminWarned and AdminToggle:Get() then
-					SN:Notify({ Title = "Admin left", Content = player.Name .. " left the server.", Duration = 8 })
+					SN:Notify({ Title = tracked[player] == "confirmed" and "Admin left" or "Suspect left", Content = player.Name .. " left the server.", Duration = 8 })
 				end
 				tracked[player] = nil
 			end
@@ -915,6 +1114,15 @@ local function adminLoop(interval, step)
 	end)
 end
 
+AdminLogSection:CreateButton({
+	Name = "Clear admin log",
+	Callback = function()
+		table.clear(adminLog)
+		saveAdminLog()
+		showAdmins()
+	end,
+})
+
 local function startAdminAlert()
 	if type(request) == "function" then
 		adminLoop(0.3, checkNextAdmin)
@@ -923,10 +1131,12 @@ local function startAdminAlert()
 	end
 	adminLoop(0.2, function()
 		watchMassPull()
-		watchAdminSpeed()
+		watchPerks()
+		watchRockTimes()
 	end)
 	adminLoop(1, function()
 		forgetLeavers()
+		warnLoggedAdmins()
 		showAdmins()
 	end)
 end
