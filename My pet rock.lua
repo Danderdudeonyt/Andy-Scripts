@@ -55,11 +55,13 @@ local FLING_ROUND = 4 -- rocks per round before returning home
 local FLING_REST = 0.6 -- seconds at home between rounds, which lets grabs and hops run
 local FLING_SPEED = 12000 -- studs per second other players see your character hit the rock with
 local FLING_RANGE = 3000 -- studs; rocks further away than this have already left the map
-local BRING_SPEED = 45 -- studs per second the rock pushes a player towards you
+local BRING_SPEED = 30 -- studs per second the rock pushes a player towards you
 local BRING_DISTANCE = 12 -- studs from you at which a player counts as brought
 local BRING_TIMEOUT = 15 -- seconds per player
 local BRING_SLIP = 10 -- studs a player may fall behind the rock's front before it goes behind them again
 local BRING_RANGE = 2000 -- studs
+local OVERHEAD_GAP = 70 -- studs between you and the underside of your held rock
+local LONG_ROPE = 5000 -- studs
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
 
 local environment = type(getgenv) == "function" and getgenv() or _G
@@ -792,22 +794,18 @@ local FlingToggle = FunSection:CreateToggle({
 FlingStatus = FunSection:CreateLabel("Fling: off")
 
 local BringSection = FunTab:CreateSection("Player grab")
-local BringStatus
+local BringStatus, SteadyToggle
 local bringRun = 0
 
 local function setBringStatus(text)
 	if running() then BringStatus:SetText("Player grab: " .. text) end
 end
 
--- Only a rock on its leash is solid for other players, and only its simulator can move it for everyone.
 local function myLeashedRock()
 	local handle = heldRockHandle(LocalPlayer)
 	local rope = handle and handle:FindFirstChildOfClass("RopeConstraint")
-	if not rope then return nil, nil, "pull your rock out and press WALK first" end
-	if type(isnetworkowner) == "function" and not isnetworkowner(handle) then
-		return nil, nil, "the server controls your rock right now, try again"
-	end
-	return handle, rope
+	if rope then return handle, rope end
+	return nil, nil
 end
 
 local function rootOf(player)
@@ -818,6 +816,68 @@ end
 
 local function flat(vector)
 	return Vector3.new(vector.X, 0, vector.Z)
+end
+
+-- The leashed rock is solid and can be far bigger than you, so on its own it throws you off the map.
+-- These changes only exist here: other players still see a solid rock on a normal rope.
+-- The rope has to stay enabled, because the rock's movement does not reach other players without it.
+local softened -- { handle, rope, ropeLength, parts } while the rock is being held
+local rockConnections = {}
+local rockGoal -- { cframe, velocity } while a player is being pushed
+
+local function softenRock()
+	if not (running() and SteadyToggle:Get()) then return end
+	local handle, rope = myLeashedRock()
+	if not handle then return end
+	if not softened or softened.handle ~= handle or softened.rope ~= rope then
+		softened = { handle = handle, rope = rope, ropeLength = rope.Length, parts = {} }
+	end
+	for _, part in handle.Parent:GetDescendants() do
+		if part:IsA("BasePart") and part.CanCollide then
+			softened.parts[part] = true
+			part.CanCollide = false
+		end
+	end
+	if rope.Length ~= LONG_ROPE then rope.Length = LONG_ROPE end
+end
+
+-- Only call this once the rock is out of the world: turning solid next to people throws them.
+local function restoreRock()
+	local held = softened
+	softened = nil
+	if not held or not held.rope:IsDescendantOf(held.handle) then return end
+	held.rope.Length = held.ropeLength
+	for part in held.parts do part.CanCollide = true end
+end
+
+local function holdRock()
+	if not softened then return end
+	local handle = softened.handle
+	if not handle:IsDescendantOf(workspace) then
+		restoreRock()
+		return
+	end
+	if not softened.rope:IsDescendantOf(handle) then
+		softened = nil
+		return
+	end
+	if not (running() and SteadyToggle:Get()) then
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid then humanoid:UnequipTools() end
+		if not handle:IsDescendantOf(workspace) then restoreRock() end
+		return
+	end
+
+	local myRoot = rootOf(LocalPlayer)
+	if rockGoal then
+		handle.CFrame = rockGoal.cframe
+		handle.AssemblyLinearVelocity = rockGoal.velocity
+	elseif myRoot then
+		handle.CFrame = CFrame.new(myRoot.Position + Vector3.new(0, handle.Size.Y / 2 + OVERHEAD_GAP, 0))
+		handle.AssemblyLinearVelocity = Vector3.zero
+	end
+	handle.AssemblyAngularVelocity = Vector3.zero
 end
 
 -- Places the rock behind the player and moves its front edge towards you at a steady speed.
@@ -837,32 +897,18 @@ local function pushToMe(player, handle, stillWanted)
 
 		local now = os.clock()
 		local away = offset.Unit
-		if not front or distance > front + BRING_SLIP or distance < front - BRING_SLIP then front = distance + 4 end
+		if not front or distance > front + BRING_SLIP or distance < front - BRING_SLIP then front = distance + 6 end
 		front = math.max(front - BRING_SPEED * (now - last), BRING_DISTANCE - 2)
 		last = now
 
 		local center = myRoot.Position + away * (front + radius)
-		handle.CFrame = CFrame.new(center.X, theirRoot.Position.Y, center.Z)
-		handle.AssemblyLinearVelocity = away * -BRING_SPEED
-		handle.AssemblyAngularVelocity = Vector3.zero
+		rockGoal = {
+			cframe = CFrame.new(center.X, theirRoot.Position.Y, center.Z),
+			velocity = away * -BRING_SPEED,
+		}
 		RunService.Heartbeat:Wait()
 	end
 	return false
-end
-
--- The rock can be huge, so putting it back beside you would push the brought players away again.
-local function parkingSpot(handle, restOffset, broughtPlayers)
-	local myRoot = rootOf(LocalPlayer)
-	if not myRoot then return nil end
-	local side = Vector3.zero
-	for _, player in broughtPlayers do
-		local root = rootOf(player)
-		local offset = root and flat(root.Position - myRoot.Position)
-		if offset and offset.Magnitude > 0.1 then side += offset.Unit end
-	end
-	if side.Magnitude < 0.1 then return myRoot.Position + restOffset end
-	local radius = math.max(handle.Size.X, handle.Size.Z) / 2
-	return myRoot.Position - side.Unit * (radius + 4) + Vector3.new(0, restOffset.Y, 0)
 end
 
 local function bringPlayers(targets)
@@ -874,45 +920,44 @@ local function bringPlayers(targets)
 		setBringStatus("busy with a rock, try again")
 		return
 	end
-	local handle, rope, problem = myLeashedRock()
+	if not SteadyToggle:Get() then SteadyToggle:Set(true) end
+	local handle = myLeashedRock()
 	if not handle then
-		setBringStatus(problem)
+		setBringStatus("pull your rock out and press WALK first")
 		return
 	end
 
 	busy = true
-	local myRoot = rootOf(LocalPlayer)
-	local restOffset = myRoot and handle.Position - myRoot.Position
-	local collided, roped = handle.CanCollide, rope.Enabled
-	local brought, tried = {}, 0
+	local brought, tried = 0, 0
+	local problem
 	local ok, err = pcall(function()
-		-- These two only change here: others still see a solid rock, but it cannot push or drag you.
-		handle.CanCollide = false
-		rope.Enabled = false
+		if not waitUntil(1, function() return softened ~= nil end) then
+			problem = "could not take hold of the rock, try again"
+			return
+		end
+		if type(isnetworkowner) == "function" and not isnetworkowner(handle) then
+			problem = "the server controls your rock right now, try again"
+			return
+		end
 		for _, player in targets do
-			if not stillWanted() or not handle:IsDescendantOf(workspace) then break end
+			if not stillWanted() or not SteadyToggle:Get() or not handle:IsDescendantOf(workspace) then break end
 			if player.Parent == Players and player ~= LocalPlayer and rootOf(player) then
 				tried += 1
 				setBringStatus("bringing " .. player.Name)
-				if pushToMe(player, handle, stillWanted) then table.insert(brought, player) end
+				if pushToMe(player, handle, stillWanted) then brought += 1 end
+				rockGoal = nil
 			end
 		end
 	end)
-
-	if handle:IsDescendantOf(workspace) then
-		local spot = restOffset and parkingSpot(handle, restOffset, brought)
-		if spot then handle.CFrame = CFrame.new(spot) end
-		handle.AssemblyLinearVelocity = Vector3.zero
-		handle.AssemblyAngularVelocity = Vector3.zero
-		rope.Enabled = roped
-		handle.CanCollide = collided
-	end
+	rockGoal = nil
 	busy = false
 	if not ok then
 		warn("[Rock Grabber] player grab: " .. tostring(err))
 		setBringStatus("error, see console")
+	elseif problem then
+		setBringStatus(problem)
 	else
-		setBringStatus(string.format("brought %d of %d", #brought, tried))
+		setBringStatus(string.format("brought %d of %d", brought, tried))
 	end
 end
 
@@ -929,6 +974,19 @@ local function everyoneByDistance()
 	table.sort(found, function(a, b) return distances[a] < distances[b] end)
 	return found
 end
+
+SteadyToggle = BringSection:CreateToggle({
+	Name = "Hold rock overhead",
+	Description = "Turn on before WALK so your rock can't throw you",
+	Default = false,
+})
+table.insert(rockConnections, RunService.Stepped:Connect(softenRock))
+table.insert(rockConnections, RunService.Heartbeat:Connect(function()
+	holdRock()
+	if not running() and not softened then
+		for _, connection in rockConnections do connection:Disconnect() end
+	end
+end))
 
 local BringTarget = BringSection:CreateDropdown({ Name = "Player", Players = true })
 BringSection:CreateButton({
