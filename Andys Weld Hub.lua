@@ -72,6 +72,7 @@ local AIR_FLOOR = -3.8 -- studs; close enough to jump from, too far to stand on
 local AIR_FLOOR_TIME = 0.1 -- seconds the mid-air floor is there, and then gone again
 local LID_OFFSET = 2.2 -- studs; overlaps their head, which pushes them back down
 local RETURN_TIME = 0.3 -- seconds you are held still back at your old spot
+local RENDER_BIND_NAME = "WeldHubTruePosition"
 local CONNECT_GRACE = 30 -- seconds after starting in which scriptnow may still be connecting
 
 local environment = type(getgenv) == "function" and getgenv() or _G
@@ -459,8 +460,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	end
 
 	function ride:rocket()
-		local ready = self.now - self.startedAt >= LOCK_TIME
-		place((ready and ROCKET_OVERLAP or 0) - STANDING_ON_YOU)
+		place(ROCKET_OVERLAP - STANDING_ON_YOU)
 		slideUnder(Vector3.zero)
 	end
 
@@ -475,6 +475,13 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		myRoot.AssemblyLinearVelocity = push
 		myRoot.AssemblyAngularVelocity = Vector3.zero
 		lockTo(myRoot, theirRoot)
+	end
+
+	-- What you send out is a distance from them, which on your own screen would be a spot near the middle of
+	-- the map. So every picture is drawn with you where you really are, before the camera looks at you.
+	local function showTruePosition()
+		if not myRoot.Parent or not theirRoot.Parent then return end
+		myRoot.CFrame = theirRoot.CFrame * offset
 	end
 
 	-- People face where they walk, except in shift lock. They turn faster than you can see, so the
@@ -624,6 +631,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		end
 	end
 
+	RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Camera.Value - 10, showTruePosition)
 	local beforePhysics = RunService.Stepped:Connect(hold)
 	local afterPhysics = RunService.Heartbeat:Connect(function(dt)
 		local ok, err = pcall(function()
@@ -645,6 +653,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		end
 		task.wait()
 	end
+	RunService:UnbindFromRenderStep(RENDER_BIND_NAME)
 	beforePhysics:Disconnect()
 	afterPhysics:Disconnect()
 	if failure then error(failure, 0) end
@@ -673,7 +682,6 @@ local function liftPlayer(player, mode)
 
 	busy = true
 	local result, myRoot, home, myHumanoid
-	local camera = workspace.CurrentCamera
 	local ok, err = pcall(function()
 		if not leaveSeat() or not rootOf(LocalPlayer) then
 			result = "your character cannot move right now"
@@ -689,13 +697,11 @@ local function liftPlayer(player, mode)
 		myHumanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 		myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
 		myHumanoid.PlatformStand = true
-		camera.CameraSubject = player.Character:FindFirstChildOfClass("Humanoid")
 		result = carryPlayer(player, myRoot, mode, stillWanted)
 	end)
 
 	if myHumanoid then
 		myHumanoid.PlatformStand = false
-		camera.CameraSubject = myHumanoid
 	end
 	local homeOk, homeError = pcall(function()
 		if myRoot and myRoot.Parent then lockTo(myRoot, nil) end
