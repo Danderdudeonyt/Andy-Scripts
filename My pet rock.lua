@@ -66,6 +66,7 @@ local BRING_SLIP = 15 -- studs they may lag beyond that
 local BRING_SETTLED = 25 -- studs per second; faster than this they are still sliding past you
 local BRING_RANGE = 2000 -- studs
 local OVERHEAD_GAP = 70 -- studs between you and the underside of your held rock
+local OVERHEAD_PAUSE = 0.5 -- seconds the rock hangs overhead first, so other players see it leave your hand
 local LONG_ROPE = 5000 -- studs
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
 
@@ -392,6 +393,8 @@ local function stowMyRock()
 	if humanoid and rock and rock:IsA("Tool") then humanoid:UnequipTools() end
 end
 
+local holdingRock = false -- while Player grab has the rock out, the lock leaves it alone
+
 local LockSection = Tab:CreateSection("My rock")
 local LockToggle = LockSection:CreateToggle({
 	Name = "Rock lock",
@@ -412,7 +415,7 @@ lockConnection = RunService.Heartbeat:Connect(function()
 	end
 	if not rockLocked then return end
 	hideBackpack()
-	stowMyRock()
+	if not holdingRock then stowMyRock() end
 end)
 
 local teleporting = false
@@ -799,7 +802,7 @@ local FlingToggle = FunSection:CreateToggle({
 FlingStatus = FunSection:CreateLabel("Fling: off")
 
 local BringSection = FunTab:CreateSection("Player grab")
-local BringStatus, SteadyToggle
+local BringStatus
 local bringRun = 0
 
 local function setBringStatus(text)
@@ -831,7 +834,7 @@ local rockConnections = {}
 local rockGoal -- { cframe, velocity } while a player is being pushed
 
 local function softenRock()
-	if not (running() and SteadyToggle:Get()) then return end
+	if not (running() and holdingRock) then return end
 	local handle, rope = myLeashedRock()
 	if not handle then return end
 	if not softened or softened.handle ~= handle or softened.rope ~= rope then
@@ -866,10 +869,8 @@ local function holdRock()
 		softened = nil
 		return
 	end
-	if not (running() and SteadyToggle:Get()) then
-		local character = LocalPlayer.Character
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		if humanoid then humanoid:UnequipTools() end
+	if not (running() and holdingRock) then
+		stowMyRock()
 		if not handle:IsDescendantOf(workspace) then restoreRock() end
 		return
 	end
@@ -956,36 +957,90 @@ local function pushToMe(player, handle, stillWanted)
 	return false, stillWanted() and player.Name .. " got stuck on the way" or "stopped"
 end
 
+-- The game listens for these clicks on the server, so the click itself has to be sent there.
+local function pressRockButton(name)
+	local gui = LocalPlayer.PlayerGui:FindFirstChild("Rock Customization")
+	local frame = gui and gui:FindFirstChild("Play_Frame")
+	if not frame or type(replicatesignal) ~= "function" then return false end
+	for _, label in frame:GetDescendants() do
+		if label:IsA("TextLabel") and label.Text == name and label.Parent:IsA("GuiButton") then
+			replicatesignal(label.Parent.MouseButton1Click)
+			return true
+		end
+	end
+	return false
+end
+
+-- Returns the rock's handle once it hangs overhead on its leash, or nil and the reason.
+-- The last value tells whether the rock was switched from CARRY to WALK.
+local function takeOutRock()
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not rootOf(LocalPlayer) then return nil, "wait until you have respawned", false end
+
+	if not heldRockHandle(LocalPlayer) then
+		local rock = LocalPlayer.Backpack:FindFirstChild("Rock")
+		if not rock or not rock:IsA("Tool") then return nil, "you have no rock to use", false end
+		humanoid:EquipTool(rock)
+		if not waitUntil(2, function() return heldRockHandle(LocalPlayer) ~= nil end) then
+			return nil, "could not pull your rock out", false
+		end
+	end
+
+	local pressedWalk = false
+	if not myLeashedRock() then
+		pressedWalk = pressRockButton("WALK")
+		if not pressedWalk then return nil, "could not press WALK", false end
+		if not waitUntil(3, function() return myLeashedRock() ~= nil end) then
+			return nil, "the leash did not come out, try again", true
+		end
+	end
+
+	local handle = myLeashedRock()
+	local ready = waitUntil(3, function()
+		local myRoot = rootOf(LocalPlayer)
+		local assembly = handle.AssemblyRootPart
+		local inHand = assembly and myRoot and assembly == myRoot.AssemblyRootPart
+		local controlled = type(isnetworkowner) ~= "function" or isnetworkowner(handle)
+		return softened ~= nil and softened.handle == handle and controlled and not inHand
+	end)
+	if not ready then return nil, "the server controls your rock right now, try again", pressedWalk end
+	task.wait(OVERHEAD_PAUSE)
+	return handle, nil, pressedWalk
+end
+
+local function putRockAway(pressedWalk)
+	-- Left on WALK, the rock would be solid and throw you the next time you pull it out yourself.
+	if pressedWalk and heldRockHandle(LocalPlayer) and pressRockButton("CARRY") then
+		waitUntil(2, function() return myLeashedRock() == nil end)
+	end
+	stowMyRock()
+	holdingRock = false
+end
+
 local function bringPlayers(targets)
 	bringRun += 1
 	local run = bringRun
 	local function stillWanted() return running() and bringRun == run end
 
-	if not waitUntil(2, function() return not busy end) then
+	if not waitUntil(5, function() return not busy end) then
 		setBringStatus("busy with a rock, try again")
 		return
 	end
-	if not SteadyToggle:Get() then SteadyToggle:Set(true) end
-	local handle = myLeashedRock()
-	if not handle then
-		setBringStatus("pull your rock out and press WALK first")
-		return
-	end
+	if not stillWanted() then return end
 
 	busy = true
+	holdingRock = true
 	local brought, tried = 0, 0
 	local problem, failure
+	local pressedWalk = false
+	setBringStatus("taking your rock out")
 	local ok, err = pcall(function()
-		if not waitUntil(1, function() return softened ~= nil end) then
-			problem = "could not take hold of the rock, try again"
-			return
-		end
-		if type(isnetworkowner) == "function" and not isnetworkowner(handle) then
-			problem = "the server controls your rock right now, try again"
-			return
-		end
+		local handle
+		handle, problem, pressedWalk = takeOutRock()
+		if not handle then return end
 		for _, player in targets do
-			if not stillWanted() or not SteadyToggle:Get() or not handle:IsDescendantOf(workspace) then break end
+			if not stillWanted() or not handle:IsDescendantOf(workspace) then break end
 			if player.Parent == Players and player ~= LocalPlayer and rootOf(player) then
 				tried += 1
 				setBringStatus("bringing " .. player.Name)
@@ -996,9 +1051,11 @@ local function bringPlayers(targets)
 		end
 	end)
 	rockGoal = nil
+	local putAway, putAwayError = pcall(putRockAway, pressedWalk)
+	holdingRock = false
 	busy = false
-	if not ok then
-		warn("[Rock Grabber] player grab: " .. tostring(err))
+	if not ok or not putAway then
+		warn("[Rock Grabber] player grab: " .. tostring(ok and putAwayError or err))
 		setBringStatus("error, see console")
 	elseif problem then
 		setBringStatus(problem)
@@ -1021,11 +1078,6 @@ local function everyoneByDistance()
 	return found
 end
 
-SteadyToggle = BringSection:CreateToggle({
-	Name = "Hold rock overhead",
-	Description = "Turn on before WALK so your rock can't throw you",
-	Default = false,
-})
 table.insert(rockConnections, RunService.Stepped:Connect(softenRock))
 table.insert(rockConnections, RunService.Heartbeat:Connect(function()
 	holdRock()
@@ -1036,15 +1088,15 @@ end))
 
 local BringTarget = BringSection:CreateDropdown({ Name = "Player", Players = true })
 BringSection:CreateButton({
-	Name = "Bring player",
+	Name = "Grab player",
 	Callback = function()
 		local player = BringTarget:Get()
 		if player then bringPlayers({ player }) else setBringStatus("pick a player first") end
 	end,
 })
-BringSection:CreateButton({ Name = "Bring everyone", Callback = function() bringPlayers(everyoneByDistance()) end })
+BringSection:CreateButton({ Name = "Grab everyone", Callback = function() bringPlayers(everyoneByDistance()) end })
 BringSection:CreateButton({ Name = "Stop", Callback = function() bringRun += 1 end })
-BringStatus = BringSection:CreateLabel("Player grab: needs your rock on its leash")
+BringStatus = BringSection:CreateLabel("Player grab: takes your rock out, then puts it away")
 
 local AdminTab = Window:CreateTab({ Name = "Protection", Icon = "shield" })
 local AdminSection = AdminTab:CreateSection("Admin alert")
