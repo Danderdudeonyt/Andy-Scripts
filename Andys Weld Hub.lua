@@ -63,8 +63,6 @@ local TURN_TIME = 0.4 -- seconds to believe they walk in another direction than 
 local MOST_SIDE_PUSH = 300 -- studs per second squared
 local ELEVATOR_SPEED = 30 -- studs per second
 local LAUNCH_PUSH = 400 -- studs per second squared
-local LAUNCH_TIMEOUT = 5 -- seconds
-local LAUNCHED_HEIGHT = 15 -- studs
 local JUMP_SPEED = 30 -- studs per second up at which they count as jumping
 local CONTROL_SPEED = 30
 local CONTROL_CLEARANCE = 12 -- studs off the ground to start from
@@ -202,21 +200,10 @@ local LIFT_MODES = {
 		ride:fly(ride.height, flat(steer))
 		return "WASD, Space and Ctrl move"
 	end,
+	-- A rocket: stays under them and keeps them at launch power until it is switched off.
 	launch = function(ride)
-		if ride.thrown and ride.theirHeight - ride.startHeight > LAUNCHED_HEIGHT and ride.now - ride.thrownAt > liftDelay then
-			return nil, "launched"
-		end
-		if ride.now - ride.startedAt > LAUNCH_TIMEOUT then return nil, "could not launch" end
-		if ride.thrown then
-			ride:wait()
-			if ride:onGround() and ride.now - ride.thrownAt > liftDelay + 0.2 then
-				ride.thrown = false -- it did not reach them
-				if ride.sweeping then ride:startOver() end
-			end
-		elseif ride:launch() then
-			ride.thrown, ride.thrownAt = true, ride.now
-		end
-		return "launching"
+		ride:launch()
+		return "rocketing"
 	end,
 	superJump = function(ride)
 		if ride.jumpedAt and not ride.thrown then
@@ -731,7 +718,7 @@ local function switchLift(toggle, mode, on)
 		if other ~= toggle then other:Set(false, true) end
 	end
 	liftPlayer(LiftTarget:Get(), mode)
-	-- It ended by itself: launched, lost, seated or nobody picked.
+	-- It ended by itself: lost, seated or nobody picked.
 	if activeLift == lift then
 		activeLift = nil
 		if running() then toggle:Set(false, true) end
