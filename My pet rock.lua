@@ -71,6 +71,12 @@ local OVERHEAD_GAP = 70 -- studs between you and the underside of your held rock
 local OVERHEAD_PAUSE = 0.5 -- seconds the rock hangs overhead first, so other players see it leave your hand
 local STOW_SETTLE = 0.7 -- seconds your rock has to stay away before a grab is over
 local LONG_ROPE = 5000 -- studs
+local SPIN_SPEED = 1e4 -- radians per second other players see your character spin at
+local SPIN_LEAD = 0.3 -- seconds; sweeps up to this far ahead of a moving player, who sees you late
+local SPIN_TIMEOUT = 4 -- seconds per player
+local SPIN_FLUNG_SPEED = 250 -- studs per second at which a player counts as flung
+local SPIN_FLUNG_DISTANCE = 60 -- studs away from where they stood, same
+local SPIN_RETURN = 0.3 -- seconds you are held still back at your old spot
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
 
 local environment = type(getgenv) == "function" and getgenv() or _G
@@ -1119,6 +1125,124 @@ BringSection:CreateButton({ Name = "Grab everyone", Callback = function() bringP
 BringSection:CreateButton({ Name = "Stop", Callback = function() bringRun += 1 end })
 BringStatus = BringSection:CreateLabel("Player grab: takes your rock out, then puts it away")
 
+local PlayerFlingSection = FunTab:CreateSection("Player fling")
+local PlayerFlingStatus
+local playerFlingRun = 0
+
+local function setPlayerFlingStatus(text)
+	if running() then PlayerFlingStatus:SetText("Player fling: " .. text) end
+end
+
+-- Other players' games throw them off a spinning body. The spin is set after each physics step and
+-- removed before the next, so it is sent out but never moves your own character.
+local function spinInto(player, myRoot, rotation, stillWanted)
+	local theirRoot = rootOf(player)
+	local start = theirRoot.Position
+	local startedFling = os.clock()
+
+	local function place()
+		if not myRoot.Parent or not theirRoot.Parent then return end
+		local lead = SPIN_LEAD * (0.5 + 0.5 * math.sin((os.clock() - startedFling) * 12))
+		myRoot.CFrame = CFrame.new(theirRoot.Position + theirRoot.AssemblyLinearVelocity * lead) * rotation
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+	end
+
+	local beforePhysics = RunService.Stepped:Connect(function()
+		place()
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+	end)
+	local afterPhysics = RunService.Heartbeat:Connect(function()
+		place()
+		myRoot.AssemblyAngularVelocity = Vector3.new(0, SPIN_SPEED, 0)
+	end)
+
+	local flung = false
+	while stillWanted() and rootOf(LocalPlayer) == myRoot and os.clock() - startedFling < SPIN_TIMEOUT do
+		if rootOf(player) ~= theirRoot then
+			flung = player.Parent == Players
+			break
+		end
+		if theirRoot.AssemblyLinearVelocity.Magnitude > SPIN_FLUNG_SPEED
+			or (theirRoot.Position - start).Magnitude > SPIN_FLUNG_DISTANCE then
+			flung = true
+			break
+		end
+		task.wait()
+	end
+	beforePhysics:Disconnect()
+	afterPhysics:Disconnect()
+	if myRoot.Parent then myRoot.AssemblyAngularVelocity = Vector3.zero end
+	return flung
+end
+
+local function flingPlayers(targets)
+	playerFlingRun += 1
+	local run = playerFlingRun
+	local function stillWanted() return running() and playerFlingRun == run end
+
+	if not waitUntil(5, function() return not busy end) then
+		setPlayerFlingStatus("busy with a rock, try again")
+		return
+	end
+	if not stillWanted() then return end
+
+	busy = true
+	local flung, tried = 0, 0
+	local problem, myRoot, home, releaseCamera
+	local ok, err = pcall(function()
+		if not leaveSeat() or not rootOf(LocalPlayer) then
+			problem = "your character cannot move right now"
+			return
+		end
+		stowMyRock()
+		myRoot = rootOf(LocalPlayer)
+		home = myRoot.CFrame
+		releaseCamera = holdCamera()
+		for _, player in targets do
+			if not stillWanted() then break end
+			if rootOf(LocalPlayer) ~= myRoot then
+				problem = "you died"
+				break
+			end
+			if player.Parent == Players and player ~= LocalPlayer and rootOf(player) then
+				tried += 1
+				setPlayerFlingStatus("flinging " .. player.Name)
+				if spinInto(player, myRoot, home.Rotation, stillWanted) then flung += 1 end
+			end
+		end
+	end)
+
+	local homeOk, homeError = pcall(function()
+		local returned = os.clock()
+		while home and rootOf(LocalPlayer) == myRoot and os.clock() - returned < SPIN_RETURN do
+			myRoot.CFrame = home
+			myRoot.AssemblyLinearVelocity = Vector3.zero
+			myRoot.AssemblyAngularVelocity = Vector3.zero
+			RunService.Heartbeat:Wait()
+		end
+	end)
+	if releaseCamera then releaseCamera() end
+	busy = false
+	if not ok or not homeOk then
+		warn("[Rock Grabber] player fling: " .. tostring(ok and homeError or err))
+		setPlayerFlingStatus("error, see console")
+	else
+		setPlayerFlingStatus(string.format("flung %d of %d", flung, tried) .. (problem and ", " .. problem or ""))
+	end
+end
+
+local PlayerFlingTarget = PlayerFlingSection:CreateDropdown({ Name = "Player to fling", Players = true })
+PlayerFlingSection:CreateButton({
+	Name = "Fling player",
+	Callback = function()
+		local player = PlayerFlingTarget:Get()
+		if player then flingPlayers({ player }) else setPlayerFlingStatus("pick a player first") end
+	end,
+})
+PlayerFlingSection:CreateButton({ Name = "Fling all", Callback = function() flingPlayers(everyoneByDistance()) end })
+PlayerFlingSection:CreateButton({ Name = "Stop flinging", Callback = function() playerFlingRun += 1 end })
+PlayerFlingStatus = PlayerFlingSection:CreateLabel("Player fling: flings with your character, then returns you")
+
 local AdminTab = Window:CreateTab({ Name = "Protection", Icon = "shield" })
 local AdminSection = AdminTab:CreateSection("Admin alert")
 local AdminToggle = AdminSection:CreateToggle({
@@ -1490,6 +1614,7 @@ local function stopOtherModules()
 	FarmToggle:Set(false)
 	FlingToggle:Set(false)
 	bringRun += 1
+	playerFlingRun += 1
 	for player in autoEnabled do setGrabSwitch(player, false) end
 	local lockWasOn = LockToggle:Get()
 	if lockWasOn then LockToggle:Set(false) end
