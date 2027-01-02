@@ -363,6 +363,9 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local pushedAt, calmSince, leanOffset, leanPush
 	local creep = R15_CREEP_GUESS
 	local lastWay = Vector3.zero
+	-- Which way you push them next. Your head already points away from there while you lie under them, so that getting up
+	-- to push never swings you through them.
+	local side = Vector3.new(0, 0, 1)
 	local aim -- where you are steering them to, nil while you are not
 	local startYaw = yawOf(theirRoot.CFrame)
 	local lastText, failure, finished
@@ -395,12 +398,12 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	end
 
 	local function lie(up)
-		offset = CFrame.new(0, rest + (math.max(up, 0) - creep) / R15_RISE, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+		offset = CFrame.fromMatrix(Vector3.new(0, rest + (math.max(up, 0) - creep) / R15_RISE, 0), (-side):Cross(Vector3.yAxis), -side, Vector3.yAxis)
 		push = Vector3.zero
 		lifting, calmSince = math.max(up, 0), calmSince or os.clock()
 	end
 
-	-- Your side runs from under their middle up against the hip that faces away from where they should go.
+	-- Your back runs from under their middle up against the hip that faces away from where they should go.
 	local function leanAgainst(direction)
 		local high = -0.4 * theirRoot.Size.Y
 		local halfBody = solidReach(theirRoot, -direction, high)
@@ -408,7 +411,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local foot, hip = Vector3.new(0, low, 0) - direction * R15_FOOT_OUT, Vector3.new(0, high, 0) - direction * (halfBody - R15_PRESS)
 		local along = (hip - foot).Unit
 		local outward = (direction * along.Y - Vector3.yAxis * along:Dot(direction)).Unit
-		return CFrame.fromMatrix(hip - along * (myRoot.Size.Y / 2 - R15_REACH) - outward * myRoot.Size.X / 2, outward, along, outward:Cross(along))
+		return CFrame.fromMatrix(hip - along * (myRoot.Size.Y / 2 - R15_REACH) - outward * myRoot.Size.Z / 2, along:Cross(outward), along, outward)
 	end
 
 	-- Holds them at the height you want. They only rise on you, so going down is a short drop.
@@ -422,17 +425,11 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		end
 	end
 
-	local function startPush(now, way)
-		-- You can only push squarely against one of their four sides, so take the one that helps most.
-		local yaw = yawOf(theirRoot.CFrame)
-		local turned = (startYaw - yaw + math.pi) % (2 * math.pi) - math.pi
-		local left = CFrame.Angles(0, yaw, 0):VectorToObjectSpace(way)
-		local sideways = math.abs(left.X) > math.abs(left.Z)
-		local direction = sideways and Vector3.new(left.X > 0 and 1 or -1, 0, 0) or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
-		local pushSpeed = R15_STEP_BASE + R15_STEP_ROOT * math.sqrt(math.min(left:Dot(direction), R15_LONGEST_STEP))
+	local function startPush(now, distance)
+		local turned = (startYaw - yawOf(theirRoot.CFrame) + math.pi) % (2 * math.pi) - math.pi
 		local turn = math.clamp(turned * R15_TURN_BACK, -R15_MOST_TURN, R15_MOST_TURN)
-		leanOffset = CFrame.Angles(0, turn, 0) * leanAgainst(direction)
-		leanPush = direction * pushSpeed - Vector3.new(0, 10, 0)
+		leanOffset = CFrame.Angles(0, turn, 0) * leanAgainst(side)
+		leanPush = side * (R15_STEP_BASE + R15_STEP_ROOT * math.sqrt(distance)) - Vector3.new(0, 10, 0)
 		pushedAt = now
 	end
 
@@ -444,15 +441,22 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		if ahead.Magnitude > R15_LONGEST_STEP then ahead = ahead.Unit * R15_LONGEST_STEP end
 		aim = position + ahead
 		local since = pushedAt and now - pushedAt or math.huge
-		if since > R15_PUSH_TIME + R15_STEP_PAUSE and calmSince and now - calmSince > R15_CALM and speed.Y > -5
-			and theirRoot.CFrame.UpVector.Y > R15_UPRIGHT and height > goal - R15_TOO_LOW and ahead:Dot(way) > R15_SHORTEST_STEP then
-			startPush(now, ahead)
-			since = 0
-		end
 		if since < R15_PUSH_TIME then
 			offset, push, lifting, calmSince = leanOffset, leanPush, R15_PUSH_LIFT, nil
-		else
-			hover(height, speed)
+			return
+		end
+		-- You can only push squarely against one of their four sides, so take the one that helps most.
+		local left = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0):VectorToObjectSpace(ahead)
+		local best = math.abs(left.X) > math.abs(left.Z) and Vector3.new(left.X > 0 and 1 or -1, 0, 0)
+			or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
+		if best ~= side and left:Dot(best) > left:Dot(side) + 1 then
+			side = best
+			if calmSince then calmSince = now end
+		end
+		hover(height, speed)
+		if since > R15_PUSH_TIME + R15_STEP_PAUSE and calmSince and now - calmSince > R15_CALM and speed.Y > -5
+			and theirRoot.CFrame.UpVector.Y > R15_UPRIGHT and height > goal - R15_TOO_LOW and left:Dot(side) > R15_SHORTEST_STEP then
+			startPush(now, left:Dot(side))
 		end
 	end
 
