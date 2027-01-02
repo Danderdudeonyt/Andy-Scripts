@@ -790,6 +790,12 @@ local AdminToggle = AdminSection:CreateToggle({
 	Default = true,
 	Flag = "AdminAlert",
 })
+local DisconnectToggle = AdminSection:CreateToggle({
+	Name = "Disconnect on admin",
+	Description = "Leaves the game when one is found",
+	Default = true,
+	Flag = "AdminDisconnect",
+})
 local AdminStatus = AdminSection:CreateLabel("Admins: checking")
 local AdminList = AdminSection:CreateParagraph({ Title = "Details", Content = "Checking players" })
 local AdminLogSection = AdminTab:CreateSection("Admin log")
@@ -813,6 +819,13 @@ local function adminAlert(title, content)
 	playPings(ADMIN_SOUND_REPEATS, 0.6)
 	warn("[Rock Grabber] " .. title .. ": " .. content)
 	SN:Notify({ Title = title, Content = content, Duration = 20 })
+end
+
+local disconnected = false
+local function disconnect(reason)
+	if disconnected or not DisconnectToggle:Get() then return end
+	disconnected = true
+	LocalPlayer:Kick("[Rock Grabber] " .. reason)
 end
 
 local adminLog = {} -- user id -> { name, level, signs, lastSeen }
@@ -857,6 +870,7 @@ local function recordSign(player, sign, level, title, content)
 
 	adminWarned[player] = entry.level
 	adminAlert(title, content)
+	if entry.level == "confirmed" then disconnect(content) end
 end
 
 local function warnLoggedAdmins()
@@ -871,6 +885,7 @@ local function warnLoggedAdmins()
 		entry.name = player.Name
 		entry.lastSeen = os.time()
 		saveAdminLog()
+		if entry.level == "confirmed" then disconnect(entry.name .. " is a logged admin: " .. signList(entry)) end
 	end
 end
 
@@ -967,6 +982,7 @@ local function serverWideAction(sign, title, content)
 	for _, player in Players:GetPlayers() do
 		if adminWarned[player] == "confirmed" then
 			adminAlert(title, content .. " Likely by " .. player.Name .. ".")
+			disconnect(content)
 			return
 		end
 		if player ~= LocalPlayer and not (adminChecks[player] and adminChecks[player].result == "clear") then
@@ -979,6 +995,7 @@ local function serverWideAction(sign, title, content)
 	else
 		adminAlert(title, content .. (#names > 0 and " Could be: " .. table.concat(names, ", ") or ""))
 	end
+	disconnect(content) -- whoever pressed it, an admin is here
 end
 
 local function dropOld(events, now, window)
@@ -1082,6 +1099,7 @@ local function announcedAction(people, sign, title, content)
 	local names = {}
 	for _, player in people do table.insert(names, player.Name) end
 	adminAlert(title, "Several players share that display name: " .. table.concat(names, ", "))
+	disconnect(title)
 end
 
 local function onStealAnnounced(thiefName, victimName)
