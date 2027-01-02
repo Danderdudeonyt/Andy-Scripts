@@ -16,6 +16,11 @@ local UserInputService = game:GetService("UserInputService")
 local LocalPlayer = Players.LocalPlayer
 
 -- How a player moves while you are locked under their feet, measured in My Pet Rock.
+-- All heights below are for an R6 body, yours and theirs. fitTo shifts them for any other.
+local R6_FEET = 3 -- studs from their middle to the ground
+local R6_HEAD = 2 -- studs from their middle to the top of their head
+local R6_THICKNESS = 0.5 -- studs from your middle to your back
+local R6_WIDTH = 2 -- studs across the torso
 local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand on you lying flat
 local PUSH_PER_STUD = 2300 -- studs per second squared for every stud you overlap their feet
 local DROP_TIME = 0.1 -- seconds of a hair-thin gap under their feet, the only way down
@@ -78,7 +83,7 @@ environment.WeldHubRun = runToken
 local busy = false
 local alive = true
 local liftRun = 0
-local LiftHeight, LaunchPower
+local LiftHeight, LaunchPower, FitAvatar
 
 -- scriptnow sets SNStop when it connects, which can be after this script resumed from a hop. That is not a stop.
 local startedBeforeScriptnow = stopCount == nil
@@ -232,13 +237,36 @@ local LIFT_MODES = {
 		return "can jump in the air:"
 	end,
 	noJump = function(ride)
-		ride:at(LID_OFFSET)
+		ride:lid()
 		return "no jumping for"
 	end,
 }
 
+-- How far this pair of bodies differs from two R6 ones.
+local function fitTo(theirRoot, myRoot)
+	local fit = { feet = R6_FEET, under = 0, over = 0, side = 0 }
+	if not FitAvatar:Get() then return fit end
+	local theirs, mine = theirRoot.Parent, myRoot.Parent
+	local humanoid = theirs:FindFirstChildOfClass("Humanoid")
+	local leg = theirs:FindFirstChild("Left Leg") or theirs:FindFirstChild("Right Leg")
+	local head = theirs:FindFirstChild("Head")
+	local theirTorso = theirs:FindFirstChild("Torso") or theirs:FindFirstChild("UpperTorso")
+	local myTorso = mine:FindFirstChild("Torso") or mine:FindFirstChild("UpperTorso")
+
+	-- HipHeight is the whole leg for R15, and what comes on top of the leg for R6.
+	fit.feet = theirRoot.Size.Y / 2 + humanoid.HipHeight + (leg and leg.Size.Y or 0)
+	local thicker = myTorso and myTorso.Size.Z / 2 - R6_THICKNESS or 0
+	fit.under = R6_FEET - fit.feet - thicker
+	if head then
+		local top = theirRoot.CFrame:PointToObjectSpace(head.Position).Y + head.Size.Y / 2
+		fit.over = top - R6_HEAD + thicker
+	end
+	if theirTorso then fit.side = math.max(0, (theirTorso.Size.X - R6_WIDTH) / 2) end
+	return fit
+end
+
 -- How high they stand, even if they are in the middle of a jump.
-local function standingHeight(root)
+local function standingHeight(root, feet)
 	local characters = {}
 	for _, player in Players:GetPlayers() do
 		if player.Character then table.insert(characters, player.Character) end
@@ -247,13 +275,14 @@ local function standingHeight(root)
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = characters
 	local floor = workspace:Raycast(root.Position, Vector3.new(0, -30, 0), params)
-	return floor and math.min(root.Position.Y, floor.Position.Y + 3) or root.Position.Y
+	return floor and math.min(root.Position.Y, floor.Position.Y + feet) or root.Position.Y
 end
 
 local function carryPlayer(player, myRoot, mode, stillWanted)
 	local theirRoot = rootOf(player)
 	local theirHumanoid = player.Character:FindFirstChildOfClass("Humanoid")
-	local ride = { startHeight = standingHeight(theirRoot), startedAt = os.clock() }
+	local fit = fitTo(theirRoot, myRoot)
+	local ride = { startHeight = standingHeight(theirRoot, fit.feet), startedAt = os.clock() }
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local sent = {} -- what you did to them that you cannot see yet
 	local dropDebt, dropLeft = 0, 0
@@ -265,7 +294,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	local learned, misses = 0, {}
 
 	local function place(height, sideways)
-		offset = CFrame.new(sideways or 0, height, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+		offset = CFrame.new(sideways or 0, height + fit.under, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
 	end
 
 	-- slide is how you move under their feet as others see it, nil while you do not touch them.
@@ -276,6 +305,10 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	function ride:at(height)
 		place(height)
 		push = Vector3.zero
+	end
+
+	function ride:lid()
+		self:at(LID_OFFSET + fit.over - fit.under)
 	end
 
 	-- Locked to them, touching nothing.
@@ -364,7 +397,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	function ride:beside(sweep)
 		self.sweep = sweep
 		local stopped = sweep.stop and self.kickedAt and self.now - self.kickedAt < sweep.stop
-		place(sweep.height, stopped and 0 or side * sweep.reach)
+		place(sweep.height, stopped and 0 or side * (sweep.reach + fit.side))
 	end
 
 	function ride:onGround() return self.theirHeight < self.startHeight + 2 and math.abs(self.theirSpeed.Y) < 10 end
@@ -694,6 +727,12 @@ end
 LiftSection:CreateButton({
 	Name = "Let go",
 	Callback = function() liftRun += 1 end,
+})
+FitAvatar = LiftSection:CreateToggle({
+	Name = "Fit to avatar",
+	Description = "Measures R15, tall, short and wide bodies",
+	Default = true,
+	Flag = "FitAvatar",
 })
 LiftHeight = LiftSection:CreateSlider({
 	Name = "Elevator height",
