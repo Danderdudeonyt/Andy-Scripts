@@ -87,6 +87,7 @@ local R15_PUSH_LIFT = 48 -- studs per second up that a push gives them
 -- They only move sideways while you push, so steering is one step after another. Measured: pushing with 3, 5 and 8
 -- studs per second moves them about 2, 9 and 25 studs.
 local R15_STEP_BASE, R15_STEP_ROOT = 0.5, 1.6
+local R15_FORWARD, R15_SIDEWAYS = 0.65, 0.85 -- they go further than that forwards and sideways, so those get less
 -- Harder pushes drive you into them, and the game throws them out spinning.
 local R15_SHORTEST_STEP, R15_LONGEST_STEP = 2, 6 -- studs
 local R15_STEP_PAUSE = 0.45 -- seconds after a push until you have seen where it got them
@@ -429,7 +430,8 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local turned = (startYaw - yawOf(theirRoot.CFrame) + math.pi) % (2 * math.pi) - math.pi
 		local turn = math.clamp(turned * R15_TURN_BACK, -R15_MOST_TURN, R15_MOST_TURN)
 		leanOffset = CFrame.Angles(0, turn, 0) * leanAgainst(side)
-		leanPush = side * (R15_STEP_BASE + R15_STEP_ROOT * math.sqrt(distance)) - Vector3.new(0, 10, 0)
+		local strength = side.X ~= 0 and R15_SIDEWAYS or side.Z < 0 and R15_FORWARD or 1
+		leanPush = side * (R15_STEP_BASE + R15_STEP_ROOT * math.sqrt(distance)) * strength - Vector3.new(0, 10, 0)
 		pushedAt = now
 	end
 
@@ -446,7 +448,8 @@ local function carryR15(player, myRoot, mode, stillWanted)
 			return
 		end
 		-- You can only push squarely against one of their four sides, so take the one that helps most.
-		local left = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0):VectorToObjectSpace(ahead)
+		local facing = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0)
+		local left = facing:VectorToObjectSpace(ahead)
 		local best = math.abs(left.X) > math.abs(left.Z) and Vector3.new(left.X > 0 and 1 or -1, 0, 0)
 			or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
 		if best ~= side and left:Dot(best) > left:Dot(side) + 1 then
@@ -455,7 +458,9 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		end
 		hover(height, speed)
 		if since > R15_PUSH_TIME + R15_STEP_PAUSE and calmSince and now - calmSince > R15_CALM and speed.Y > -5
-			and theirRoot.CFrame.UpVector.Y > R15_UPRIGHT and height > goal - R15_TOO_LOW and left:Dot(side) > R15_SHORTEST_STEP then
+			and theirRoot.CFrame.UpVector.Y > R15_UPRIGHT and height > goal - R15_TOO_LOW and left:Dot(side) > R15_SHORTEST_STEP
+			-- Too far already: waiting for the wanted spot to catch up is smoother than pushing them back.
+			and facing:VectorToWorldSpace(side):Dot(way) > -0.3 then
 			startPush(now, left:Dot(side))
 		end
 	end
