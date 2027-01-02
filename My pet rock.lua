@@ -87,6 +87,7 @@ local SLIPPED_OFF = 4 -- studs below where they should be
 local ELEVATOR_SPEED = 30 -- studs per second
 local LAUNCH_TIME = 0.5 -- seconds
 local LAUNCHED_HEIGHT = 15 -- studs
+local LAUNCH_TRIES = 8 -- someone who runs and turns is easy to miss
 local JUMP_SPEED = 15 -- studs per second up at which they count as jumping
 local CONTROL_SPEED = 24
 local CONTROL_ACCELERATION = 40
@@ -1327,7 +1328,11 @@ local LIFT_MODES = {
 	launch = function(ride)
 		if ride.readyFor < LAUNCH_TIME then return Vector3.new(0, LaunchPower:Get(), 0), "launching" end
 		if ride.theirHeight - ride.startHeight > LAUNCHED_HEIGHT then return nil, "launched" end
-		if ride.readyFor > LAUNCH_TIME + 2 * LIFT_DELAY then return nil, "could not launch" end
+		if ride.readyFor > LAUNCH_TIME + 2 * LIFT_DELAY then
+			ride.tries = (ride.tries or 1) + 1
+			if ride.tries > LAUNCH_TRIES then return nil, "could not launch" end
+			ride.restart = true
+		end
 		return Vector3.zero, "launching"
 	end,
 	control = function(ride)
@@ -1442,19 +1447,19 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			if ride.theirHeight < seen.height - SLIPPED_OFF then
 				fallingSince = fallingSince or now
 				-- Wait until they have landed, then get under them again.
-				if now - fallingSince > LIFT_DELAY and math.abs(ride.theirSpeed) < 2 then
-					fallingSince = nil
-					ride.cleared = nil
-					ride.under = now
-					ride.height = ride.theirHeight
-					ride.startHeight = ride.theirHeight
-					velocity = Vector3.zero
-					trail = { { at = now, moved = moved, velocity = velocity, height = ride.height } }
-					seen = trail[1]
-				end
+				ride.restart = now - fallingSince > liftDelay and math.abs(ride.theirSpeed) < 2
 			else
 				fallingSince = nil
 			end
+		end
+		if ride.restart then
+			fallingSince, ride.restart, ride.cleared = nil, nil, nil
+			ride.under = now
+			ride.height = ride.theirHeight
+			ride.startHeight = ride.theirHeight
+			velocity = Vector3.zero
+			trail = { { at = now, moved = moved, velocity = velocity, height = ride.height } }
+			seen = trail[1]
 		end
 
 		local theirWalk = flat(theirRoot.AssemblyLinearVelocity - seen.velocity)
