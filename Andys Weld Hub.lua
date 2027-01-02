@@ -62,6 +62,7 @@ local LOCK_TIME = 0.5 -- seconds until they see you under them, before anything 
 local TURN_TIME = 0.4 -- seconds to believe they walk in another direction than they face
 local MOST_SIDE_PUSH = 300 -- studs per second squared
 local ELEVATOR_SPEED = 30 -- studs per second
+local OUT_OF_SIGHT = 1000 -- studs
 local LAUNCH_PUSH = 400 -- studs per second squared
 local JUMP_SPEED = 30 -- studs per second up at which they count as jumping
 local CONTROL_SPEED = 30
@@ -200,9 +201,9 @@ local LIFT_MODES = {
 		ride:fly(ride.height, flat(steer))
 		return "WASD, Space and Ctrl move"
 	end,
-	-- A rocket: stays under them and keeps them at launch power until it is switched off.
+	-- A rocket: stays under them and keeps them climbing at launch power until it is switched off.
 	launch = function(ride)
-		ride:launch()
+		ride:rocket(LaunchPower:Get())
 		return "rocketing"
 	end,
 	superJump = function(ride)
@@ -339,7 +340,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	end
 
 	-- Stays under their feet the whole time.
-	local function carry(self, height, wanted)
+	local function carry(self, height, wanted, climb)
 		if self.now - self.startedAt < LOCK_TIME then
 			place(-STANDING_ON_YOU)
 			remember(0, slideUnder(Vector3.zero))
@@ -356,8 +357,9 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			self.pushedAt = nil
 		end
 
-		local climb = math.clamp((height - self.nextPosition.Y) * 1.2, -25, ELEVATOR_SPEED)
-		local up = pushVertically(math.clamp((climb - self.nextSpeed.Y) * 2.5, -100, 120))
+		local most = climb and math.clamp(climb, 120, LAUNCH_PUSH) or 120
+		climb = climb or math.clamp((height - self.nextPosition.Y) * 1.2, -25, ELEVATOR_SPEED)
+		local up = pushVertically(math.clamp((climb - self.nextSpeed.Y) * 2.5, -100, most))
 		remember(up, slideUnder(((wanted or Vector3.zero) - flat(self.nextSpeed)) * 2))
 	end
 
@@ -454,6 +456,22 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 	function ride:fly(height, wanted)
 		if self.sweeping then kickAlong(self, height, wanted) else carry(self, height, wanted) end
+	end
+
+	function ride:rocket(climb)
+		if not self.sweeping then
+			carry(self, nil, nil, climb)
+			return
+		end
+		self:beside(self.sweep or SWEEPS.hold)
+		if self.now - self.startedAt < LOCK_TIME or not self:canKick() then return end
+		if self:onGround() then
+			self:kick(self:liftOffOr(SWEEPS.hold))
+		elseif self.nextSpeed.Y < climb - SWEEPS.launch.speed * 2 then
+			self:kick(SWEEPS.launch)
+		elseif self.nextSpeed.Y < climb - SWEEPS.hold.speed / 2 then
+			self:kick(SWEEPS.hold)
+		end
 	end
 
 	function ride:launch()
@@ -629,7 +647,9 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	end)
 	while stillWanted() and not finished and rootOf(LocalPlayer) == myRoot do
 		if rootOf(player) ~= theirRoot then
-			finished = "lost"
+			-- Characters this far away are no longer loaded on your side.
+			local tooFar = player.Parent == Players and ride.theirHeight and ride.theirHeight - ride.startHeight > OUT_OF_SIGHT
+			finished = tooFar and "too high up to hold on to, let go of" or "lost"
 		elseif theirRoot:IsGrounded() then
 			finished = "cannot lift a seated player:"
 		end
