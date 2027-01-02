@@ -89,16 +89,17 @@ local R15_PUSH_LIFT = 48 -- studs per second up that a push gives them
 local R15_STEP_BASE, R15_STEP_ROOT, R15_FRONT_EXTRA = 0.5, 1.6, 1.15
 local R15_SHORTEST_STEP, R15_LONGEST_STEP = 3, 16 -- studs
 local R15_STEP_PAUSE = 0.45 -- seconds after a push until you have seen where it got them
-local R15_CALM = 0.12 -- seconds you hold them before a push. Pushed while falling they shoot off
+local R15_CALM = 0.2 -- seconds you hold them before a push. Pushed while falling they shoot off
 local R15_FOOT_OUT = 0.3 -- studs your lower end is away from under their middle. Further out lifts and moves them less
 local R15_PRESS, R15_REACH = 0.1, -0.03 -- studs you lean into their hip, and reach above it
 -- Pushes slowly turn them. Turning yourself a little the other way turns them back.
 local R15_TURN_BACK, R15_MOST_TURN = 0.4, math.rad(8) -- radians per radian they are off, radians
 local R15_TOO_LOW = 7 -- studs below the wanted height where you lift them before pushing. Pushed on the ground they shoot off
 -- They only ever rise on you, so going down is letting them drop and catching them again.
-local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you let them drop
+local R15_TOO_HIGH = 2.5 -- studs above the wanted height before you let them drop
 local R15_MOST_FALL = 60 -- studs per second
-local R15_CATCH_EARLY = 0.08 -- seconds before they are back down
+local R15_CATCH = 600 -- studs per second squared that stop their fall once you are under them again
+local R15_GRIP_RISE = 1 -- studs per second they always rise a little. Any less and they can slip off
 local R15_SEEN_LATE = 0.42 -- seconds until you see what you did to them
 -- A floor only carries players who weigh less than it. Those follow your speed, so you ride them smoothly instead of
 -- pushing and dropping.
@@ -367,7 +368,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		end
 		for _, past in did do
 			if past.lift then
-				speed = Vector3.new(0, past.lift, 0)
+				speed = Vector3.new(0, math.min(past.lift, speed.Y + R15_CATCH * past.dt), 0)
 			else
 				speed -= Vector3.new(0, workspace.Gravity * past.dt, 0)
 			end
@@ -396,12 +397,12 @@ local function carryR15(player, myRoot, mode, stillWanted)
 
 	-- Holds them at the height you want. They only rise on you, so going down is a short drop.
 	local function hover(height, speed)
-		local early = sinking and math.min(speed.Y, 0) * R15_CATCH_EARLY or 0
-		sinking = height + early > goal + (sinking and 0.3 or R15_TOO_HIGH) and speed.Y > -R15_MOST_FALL
+		local stopsAt = height - math.min(speed.Y, 0) ^ 2 / (2 * R15_CATCH)
+		sinking = stopsAt > goal + (sinking and 0 or R15_TOO_HIGH) and speed.Y > -R15_MOST_FALL
 		if sinking then
 			letDrop()
 		else
-			lie(math.clamp((goal - height) * 1.5, 0, ELEVATOR_SPEED))
+			lie(math.clamp((goal - height) * 1.5, R15_GRIP_RISE, ELEVATOR_SPEED))
 		end
 	end
 
@@ -428,7 +429,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		if ahead.Magnitude > R15_LONGEST_STEP then ahead = ahead.Unit * R15_LONGEST_STEP end
 		aim = position + ahead
 		local since = pushedAt and now - pushedAt or math.huge
-		if since > R15_PUSH_TIME + R15_STEP_PAUSE and calmSince and now - calmSince > R15_CALM
+		if since > R15_PUSH_TIME + R15_STEP_PAUSE and calmSince and now - calmSince > R15_CALM and speed.Y > -5
 			and height > goal - R15_TOO_LOW and ahead:Dot(way) > R15_SHORTEST_STEP then
 			startPush(now, ahead)
 			since = 0
