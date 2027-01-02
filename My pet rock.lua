@@ -19,6 +19,7 @@ local StarterPlayer = game:GetService("StarterPlayer")
 local TeleportService = game:GetService("TeleportService")
 local MarketplaceService = game:GetService("MarketplaceService")
 local SoundService = game:GetService("SoundService")
+local UserInputService = game:GetService("UserInputService")
 local LocalPlayer = Players.LocalPlayer
 
 -- The server ignores a fire until it has seen you arrive, and a rock may be out for only a moment.
@@ -89,6 +90,8 @@ local SPIN_FLUNG_SPEED = 250 -- studs per second at which a player counts as flu
 local SPIN_FLUNG_DISTANCE = 60 -- studs away from where they stood, same
 local SPIN_CONFIRM = 0.25 -- seconds they have to keep that speed; a single spike is not a fling
 local SPIN_RETURN = 0.3 -- seconds you are held still back at your old spot
+local CLICK_RANGE = 10000 -- studs
+local CLICK_WALL_GAP = 2 -- studs kept between you and a wall you click on
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
 
 local environment = type(getgenv) == "function" and getgenv() or _G
@@ -1294,6 +1297,56 @@ PlayerFlingSection:CreateButton({
 PlayerFlingSection:CreateButton({ Name = "Fling all", Callback = function() flingPlayers(everyoneByDistance()) end })
 PlayerFlingSection:CreateButton({ Name = "Stop flinging", Callback = function() playerFlingRun += 1 end })
 PlayerFlingStatus = PlayerFlingSection:CreateLabel("Player fling: flings with your character, then returns you")
+
+do
+	local ClickSection = FunTab:CreateSection("Click teleport")
+	local keyHeld = function() return false end
+	ClickSection:CreateKeybind({
+		Name = "Hold and click",
+		Description = "Teleports you to where you click",
+		Default = Enum.KeyCode.LeftControl,
+		Mode = "Hold",
+		Flag = "ClickTeleportKey",
+		Callback = function(on, active)
+			keyHeld = on and active or function() return false end
+		end,
+	})
+
+	-- Looks through anything you could walk through, such as players and carried rocks.
+	local function clickedSpot()
+		local mouse = UserInputService:GetMouseLocation()
+		local ray = workspace.CurrentCamera:ViewportPointToRay(mouse.X, mouse.Y)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { LocalPlayer.Character }
+		params.RespectCanCollide = true
+		return workspace:Raycast(ray.Origin, ray.Direction * CLICK_RANGE, params)
+	end
+
+	local function teleportToClick()
+		local hit = clickedSpot()
+		if not hit or busy or not leaveSeat() then return end
+		local root = rootOf(LocalPlayer)
+		if not root then return end
+		local character = LocalPlayer.Character
+		local leg = character:FindFirstChild("Left Leg") or character:FindFirstChild("Right Leg")
+		local feet = root.Size.Y / 2 + character:FindFirstChildOfClass("Humanoid").HipHeight + (leg and leg.Size.Y or 0)
+		local spot = hit.Position + Vector3.new(0, feet, 0)
+		if hit.Normal.Y < 0.5 then spot = hit.Position + hit.Normal * CLICK_WALL_GAP end
+		root.CFrame = CFrame.new(spot) * root.CFrame.Rotation
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+
+	local clicks
+	clicks = UserInputService.InputBegan:Connect(function(input, usedByMenu)
+		if not running() then
+			clicks:Disconnect()
+		elseif input.UserInputType == Enum.UserInputType.MouseButton1 and not usedByMenu and keyHeld() then
+			teleportToClick()
+		end
+	end)
+end
 
 local AdminTab = Window:CreateTab({ Name = "Protection", Icon = "shield" })
 local AdminSection = AdminTab:CreateSection("Admin alert")
