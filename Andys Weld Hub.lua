@@ -81,7 +81,7 @@ local R15_RISE = 27.2 -- studs per second up for every stud you are closer than 
 local R15_REST = 0.01 -- studs closer than your body's thickness, so they never lose their floor
 -- To move them you lean from under their feet up against their hip and push. That also lifts them, so every push is
 -- followed by a short drop. Pushing and dropping take turns while you steer.
-local R15_PUSH_TIME, R15_DROP_TIME = 0.2, 0.25 -- seconds
+local R15_PUSH_TIME, R15_DROP_TIME = 0.2, 0.3 -- seconds
 -- Studs per second they gain in a push for every stud per second of yours, against their sides and front or back.
 local R15_SIDE_GAIN, R15_FRONT_GAIN = 13, 7
 local R15_MOST_PUSH = 8 -- studs per second
