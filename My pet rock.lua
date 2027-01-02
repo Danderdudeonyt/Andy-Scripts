@@ -403,7 +403,8 @@ local function releaseTarget(player)
 	if row then row.toggle:Set(false, true) end
 end
 
-local FarmSection = Tab:CreateSection("Auto farm")
+local FarmTab = Window:CreateTab({ Name = "Auto farm", Icon = "bot" })
+local FarmSection = FarmTab:CreateSection("Auto farm")
 local MinimumAge, PullOutTime
 local FarmStatus
 
