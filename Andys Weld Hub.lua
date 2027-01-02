@@ -81,24 +81,27 @@ local R15_REST = 0.01 -- studs closer than your body's thickness, so they never 
 -- To move them you lean from under their feet up against their hip and push. That also lifts them, so every push is
 -- followed by a short drop. Pushing and dropping take turns while you steer.
 local R15_PUSH_TIME = 0.2 -- seconds
-local R15_PUSH_LIFT = 45 -- studs per second up that a push gives them
--- Studs per second they gain in a push for every stud per second of yours, against their sides and front or back.
-local R15_SIDE_GAIN, R15_FRONT_GAIN = 13, 9
-local R15_MOST_PUSH = 8 -- studs per second
+local R15_PUSH_LIFT = 48 -- studs per second up that a push gives them
+-- They only move sideways while you push, so steering is one step after another. Measured: pushing with 3, 5 and 8
+-- studs per second moves them about 2, 9 and 25 studs, a little less against their front or back.
+local R15_STEP_BASE, R15_STEP_ROOT, R15_FRONT_EXTRA = 0.5, 1.6, 1.15
+local R15_SHORTEST_STEP, R15_LONGEST_STEP = 3, 16 -- studs
+local R15_STEP_PAUSE = 0.45 -- seconds after a push until you have seen where it got them
+local R15_CALM = 0.12 -- seconds you hold them before a push. Pushed while falling they shoot off
+local R15_FOOT_OUT = 0.3 -- studs your lower end is away from under their middle. Further out lifts and moves them less
 local R15_PRESS, R15_REACH = 0.1, -0.03 -- studs you lean into their hip, and reach above it
 -- Pushes slowly turn them. Turning yourself a little the other way turns them back.
 local R15_TURN_BACK, R15_MOST_TURN = 0.4, math.rad(8) -- radians per radian they are off, radians
-local R15_AIM = 1.2 -- pushes aim at this many times the wanted speed, because the air slows them down
-local R15_TOO_FAST = 30 -- studs per second more than wanted before you stop them dead
-local R15_LEAST_DROP, R15_MOST_DROP = 0.1, 0.8 -- seconds
 local R15_TOO_LOW = 7 -- studs below the wanted height where you lift them before pushing. Pushed on the ground they shoot off
 -- They only ever rise on you, so going down is letting them drop and catching them again.
 local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you let them drop
 local R15_MOST_FALL = 60 -- studs per second
-local R15_SEEN_LATE = 0.3 -- seconds until you see what you did to them
+local R15_CATCH_EARLY = 0.08 -- seconds before they are back down
+local R15_SEEN_LATE = 0.42 -- seconds until you see what you did to them
 -- A floor only carries players who weigh less than it. Those follow your speed, so you ride them smoothly instead of
 -- pushing and dropping.
 local R15_FOLLOW = 105 -- studs per second squared for every stud per second you move
+local R15_FOLLOW_LATE = 0.3 -- seconds
 local R15_FOLLOW_GAIN, R15_MOST_FOLLOW = 4, 250 -- per second, studs per second squared
 -- Lying a hair too close lifts them all the time, so you learn how much to hold against it.
 local R15_LIFT_GUESS, R15_MOST_LIFT = 70, 200 -- studs per second squared
@@ -335,27 +338,27 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local sinking = false
 	local did = {} -- what you did to them that you cannot see yet
-	local action = { lift = 0 } -- lift is the speed they go up at, nil while nothing holds them
+	local lifting = 0 -- the speed they go up at, nil while nothing holds them
 	local sent = {} -- speed you gave them that you cannot see yet
 	local lift = R15_LIFT_GUESS
-	local cycleStart, leanOffset, leanPush, leanAction
+	local pushedAt, calmSince, leanOffset, leanPush
+	local lastWay = Vector3.zero
+	local aim -- where you are steering them to, nil while you are not
 	local startYaw = yawOf(theirRoot.CFrame)
 	local lastText, failure, finished
 
 	local function letDrop()
 		offset, push = CFrame.new(0, -20, 0), Vector3.zero
-		action = {}
+		lifting, calmSince = nil, nil
 	end
 
 	-- Where they are right now: what you see of them plus everything you did since.
 	local function predict(now, dt)
-		table.insert(did, { at = now, dt = dt, lift = action.lift, gain = action.gain })
+		table.insert(did, { at = now, dt = dt, lift = lifting })
 		while did[1].at < now - R15_SEEN_LATE do table.remove(did, 1) end
 		local height, speed = theirRoot.Position.Y, theirRoot.AssemblyLinearVelocity
 		for _, past in did do
-			if past.gain then
-				speed = flat(speed) + past.gain * (past.dt / R15_PUSH_TIME) + Vector3.new(0, past.lift, 0)
-			elseif past.lift then
+			if past.lift then
 				speed = Vector3.new(0, past.lift, 0)
 			else
 				speed -= Vector3.new(0, workspace.Gravity * past.dt, 0)
@@ -369,8 +372,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local function lie(up)
 		offset = CFrame.new(0, rest + math.max(up, 0) / R15_RISE, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
 		push = Vector3.zero
-		action = { lift = math.max(up, 0) }
-		cycleStart = nil
+		lifting, calmSince = math.max(up, 0), calmSince or os.clock()
 	end
 
 	-- Your side runs from under their middle up against the hip that faces away from where they should go.
@@ -378,53 +380,65 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local halfBody = math.abs(direction.X) > 0.5 and theirRoot.Size.X / 2 or theirRoot.Size.Z / 2
 		local high = -0.4 * theirRoot.Size.Y
 		local low = math.max(0.01 - feet, high - 1.1 * myRoot.Size.Y)
-		local foot, hip = Vector3.new(0, low, 0), Vector3.new(0, high, 0) - direction * (halfBody - R15_PRESS)
+		local foot, hip = Vector3.new(0, low, 0) - direction * R15_FOOT_OUT, Vector3.new(0, high, 0) - direction * (halfBody - R15_PRESS)
 		local along = (hip - foot).Unit
 		local outward = (direction * along.Y - Vector3.yAxis * along:Dot(direction)).Unit
 		return CFrame.fromMatrix(hip - along * (myRoot.Size.Y / 2 - R15_REACH) - outward * myRoot.Size.X / 2, outward, along, outward:Cross(along))
 	end
 
-	local function shove(wanted, height, speed, now)
-		local since = cycleStart and now - cycleStart - R15_PUSH_TIME
-		if not since or since > R15_MOST_DROP or (since > R15_LEAST_DROP and speed.Y < 0 and height <= goal) then
-			local moving = flat(speed)
-			if height < goal - R15_TOO_LOW or moving.Magnitude > wanted.Magnitude + R15_TOO_FAST then
-				lie(math.clamp((goal - height) * 1.5, 0, ELEVATOR_SPEED))
-				return
-			end
-			cycleStart, since = now, -R15_PUSH_TIME
-			-- You can only push squarely against one of their four sides, so take the one that helps most.
-			local yaw = yawOf(theirRoot.CFrame)
-			local turned = (startYaw - yaw + math.pi) % (2 * math.pi) - math.pi
-			local facing = CFrame.Angles(0, yaw, 0)
-			local left = facing:VectorToObjectSpace(wanted * R15_AIM - moving)
-			-- Fast enough: lean the same way without pushing, so they glide on.
-			local gliding = left:Dot(facing:VectorToObjectSpace(wanted)) <= 0
-			if gliding then left = facing:VectorToObjectSpace(wanted) end
-			local sideways = math.abs(left.X) > math.abs(left.Z)
-			local direction = sideways and Vector3.new(left.X > 0 and 1 or -1, 0, 0)
-				or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
-			local gain = sideways and R15_SIDE_GAIN or R15_FRONT_GAIN
-			local pushSpeed = gliding and 0 or math.min(left:Dot(direction) / gain, R15_MOST_PUSH)
-			local turn = math.clamp(turned * R15_TURN_BACK, -R15_MOST_TURN, R15_MOST_TURN)
-			leanOffset = CFrame.Angles(0, turn, 0) * leanAgainst(direction)
-			leanPush = direction * pushSpeed - Vector3.new(0, 10, 0)
-			leanAction = { lift = R15_PUSH_LIFT, gain = facing:VectorToWorldSpace(direction * pushSpeed * gain) }
-		end
-		if since < 0 then
-			offset, push, action = leanOffset, leanPush, leanAction
-		else
+	-- Holds them at the height you want. They only rise on you, so going down is a short drop.
+	local function hover(height, speed)
+		local early = sinking and math.min(speed.Y, 0) * R15_CATCH_EARLY or 0
+		sinking = height + early > goal + (sinking and 0.3 or R15_TOO_HIGH) and speed.Y > -R15_MOST_FALL
+		if sinking then
 			letDrop()
+		else
+			lie(math.clamp((goal - height) * 1.5, 0, ELEVATOR_SPEED))
+		end
+	end
+
+	local function startPush(now, way)
+		-- You can only push squarely against one of their four sides, so take the one that helps most.
+		local yaw = yawOf(theirRoot.CFrame)
+		local turned = (startYaw - yaw + math.pi) % (2 * math.pi) - math.pi
+		local left = CFrame.Angles(0, yaw, 0):VectorToObjectSpace(way)
+		local sideways = math.abs(left.X) > math.abs(left.Z)
+		local direction = sideways and Vector3.new(left.X > 0 and 1 or -1, 0, 0) or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
+		local pushSpeed = R15_STEP_BASE + R15_STEP_ROOT * math.sqrt(math.min(left:Dot(direction), R15_LONGEST_STEP))
+		if not sideways then pushSpeed *= R15_FRONT_EXTRA end
+		local turn = math.clamp(turned * R15_TURN_BACK, -R15_MOST_TURN, R15_MOST_TURN)
+		leanOffset = CFrame.Angles(0, turn, 0) * leanAgainst(direction)
+		leanPush = direction * pushSpeed - Vector3.new(0, 10, 0)
+		pushedAt = now
+	end
+
+	local function stepTowards(wanted, height, speed, now, dt)
+		local position, way = flat(theirRoot.Position), wanted.Unit
+		if way:Dot(lastWay) < 0.7 then aim = nil end
+		lastWay = way
+		local ahead = (aim or position) + wanted * dt - position
+		if ahead.Magnitude > R15_LONGEST_STEP then ahead = ahead.Unit * R15_LONGEST_STEP end
+		aim = position + ahead
+		local since = pushedAt and now - pushedAt or math.huge
+		if since > R15_PUSH_TIME + R15_STEP_PAUSE and calmSince and now - calmSince > R15_CALM
+			and height > goal - R15_TOO_LOW and ahead:Dot(way) > R15_SHORTEST_STEP then
+			startPush(now, ahead)
+			since = 0
+		end
+		if since < R15_PUSH_TIME then
+			offset, push, lifting, calmSince = leanOffset, leanPush, R15_PUSH_LIFT, nil
+		else
+			hover(height, speed)
 		end
 	end
 
 	local function carryAlong(wanted, now, dt)
-		while sent[1] and now - sent[1].at > R15_SEEN_LATE do table.remove(sent, 1) end
+		while sent[1] and now - sent[1].at > R15_FOLLOW_LATE do table.remove(sent, 1) end
 		local speed = theirRoot.AssemblyLinearVelocity
-		local height = theirRoot.Position.Y + speed.Y * R15_SEEN_LATE
+		local height = theirRoot.Position.Y + speed.Y * R15_FOLLOW_LATE
 		for _, past in sent do
 			speed += past.gain
-			height += past.gain.Y * (R15_SEEN_LATE - (now - past.at))
+			height += past.gain.Y * (R15_FOLLOW_LATE - (now - past.at))
 		end
 		local up = math.clamp((goal - height) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
 		local pull = (wanted + Vector3.new(0, up, 0) - speed) * R15_FOLLOW_GAIN
@@ -434,7 +448,6 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		offset = CFrame.new(0, rest, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
 		-- What you send counts from where they face.
 		push = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0):VectorToObjectSpace((pull - Vector3.new(0, lift, 0)) / R15_FOLLOW)
-		cycleStart = nil
 	end
 
 	local function step(dt)
@@ -459,15 +472,10 @@ local function carryR15(player, myRoot, mode, stillWanted)
 			if myRoot.AssemblyMass > theirRoot.AssemblyMass then
 				carryAlong(flat(steer), now, dt)
 			elseif flat(steer).Magnitude > 0 then
-				shove(flat(steer), nowHeight, nowSpeed, now)
+				stepTowards(flat(steer), nowHeight, nowSpeed, now, dt)
 			else
-				sinking = nowHeight > goal + (sinking and 0.3 or R15_TOO_HIGH) and nowSpeed.Y > -R15_MOST_FALL
-				if sinking then
-					letDrop()
-					cycleStart = nil
-				else
-					lie(math.clamp((goal - nowHeight) * 1.5, 0, ELEVATOR_SPEED))
-				end
+				aim = nil
+				hover(nowHeight, nowSpeed)
 			end
 		end
 		if text ~= lastText then
