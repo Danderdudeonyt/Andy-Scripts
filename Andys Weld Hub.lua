@@ -3,6 +3,7 @@ if not game:IsLoaded() then game.Loaded:Wait() end
 -- The menu library closes the menu that was opened before. Rock Grabber's may stay open next to this one.
 local function loadMenuLibrary(mine, neighbour)
 	local shared = type(getgenv) == "function" and getgenv() or _G
+	shared.WeldHubRun = nil -- stops the copy that ran before this one, even if the download fails
 	if shared[mine] then pcall(shared[mine].Reset, shared[mine]) end
 	if shared[neighbour] and shared.__ScriptNowUI == shared[neighbour] then shared.__ScriptNowUI = nil end
 	shared[mine] = loadstring(game:HttpGet("https://scriptnow.net/ui/v1.luau"))()
@@ -72,6 +73,7 @@ local CONTROL_CLEARANCE = 12 -- studs off the ground to start from
 local AIR_FLOOR = -3.8 -- studs; close enough to jump from, too far to stand on
 local AIR_FLOOR_TIME = 0.1 -- seconds the mid-air floor is there, and then gone again
 local LID_OFFSET = 2.2 -- studs; overlaps their head, which pushes them back down
+local TELEPORTED = 100 -- studs someone moves at once that their speed does not explain
 local RETURN_TIME = 0.3 -- seconds you are held still back at your old spot
 -- R15 players stand on a sensor under their hips instead of on their legs, so they need another grip. Measured in
 -- Murder Mystery 2. Lying under their feet you are their floor: the closer you are, the faster they rise, they never
@@ -115,6 +117,7 @@ local R15_FOLLOW_GAP = 0.2 -- studs lower than right under their feet
 local R15_LIFT_GUESS = 20 -- studs per second squared they still rise by themselves. Learned from what they really do
 local R15_MOST_LIFT, R15_LEARN_LIFT = 300, 0.5 -- studs per second squared, per second
 local R15_RUNAWAY = 70 -- studs per second up at which you let go until they come down again
+local R15_MOST_RIDE = 60 -- studs per second up that heavier players can take. Any faster and they start to tumble
 local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs for the launch
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
 -- Holding on is what makes them faster: about 350000 studs per second more every second.
@@ -239,6 +242,35 @@ local function lockTo(myRoot, theirRoot)
 	sethiddenproperty(myRoot, "PhysicsRepRootPart", theirRoot)
 end
 
+-- Where you go back to. The game can teleport you while you are locked to someone, for a new round for example. Then
+-- that is where you belong, so look for it before every time you move yourself.
+local home, placedAt, placedWhen
+local placedSpeed = Vector3.zero
+local function placeMe(myRoot, frame, velocity)
+	local now = os.clock()
+	if placedAt then
+		local explained = placedSpeed.Magnitude * (now - placedWhen) * 2
+		if (myRoot.CFrame.Position - placedAt).Magnitude > TELEPORTED + explained then home = myRoot.CFrame end
+	end
+	myRoot.CFrame = frame
+	placedAt, placedWhen = frame.Position, now
+	if velocity then
+		placedSpeed = velocity
+		myRoot.AssemblyLinearVelocity = velocity
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+-- Tells you when the game moved them somewhere else. Call it once per frame.
+local function teleportWatch(root)
+	local last = root.Position
+	return function(dt)
+		local moved = (root.Position - last).Magnitude
+		last = root.Position
+		return moved > TELEPORTED + root.AssemblyLinearVelocity.Magnitude * dt * 3
+	end
+end
+
 local liftDelay = LIFT_DELAY
 
 local LIFT_MODES = {
@@ -252,6 +284,7 @@ local LIFT_MODES = {
 		ride.height = ride.height or ride.startHeight + CONTROL_CLEARANCE
 		-- Going down, the wanted height does not run far ahead of them.
 		if steer.Y > 0 or ride.height > ride.theirHeight - 60 then ride.height += steer.Y * dt end
+		ride.height = math.min(ride.height, math.max(ride.theirHeight, ride.startHeight) + 30)
 		ride:fly(ride.height, flat(steer))
 		return "WASD, Space and Ctrl move"
 	end,
@@ -344,6 +377,18 @@ local function solidReach(root, direction, height)
 	return reach
 end
 
+-- Runs these every frame until done says so, and never leaves them running, whatever goes wrong.
+local function eachFrame(beforeCamera, beforePhysics, afterPhysics, done)
+	RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Camera.Value - 10, beforeCamera)
+	local connections = { RunService.Stepped:Connect(beforePhysics), RunService.Heartbeat:Connect(afterPhysics) }
+	local ok, err = pcall(function()
+		while not done() do task.wait() end
+	end)
+	RunService:UnbindFromRenderStep(RENDER_BIND_NAME)
+	for _, connection in connections do connection:Disconnect() end
+	if not ok then error(err, 0) end
+end
+
 local function yawOf(frame)
 	local look = frame.LookVector
 	return math.atan2(-look.X, -look.Z)
@@ -369,7 +414,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local touchingSince -- nil while you let them go
 	local pushedAt, calmSince, leanOffset, leanPush
 	local creep = R15_CREEP_GUESS
-	local stuck = false -- something above them keeps them from rising
+	local stuck, blockedSince = false, nil -- something above them keeps them from rising
 	local lastWay = Vector3.zero
 	-- Which way you push them next. Your head already points away from there while you lie under them, so that getting up
 	-- to push never swings you through them.
@@ -377,6 +422,17 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local aim -- where you are steering them to, nil while you are not
 	local startYaw = yawOf(theirRoot.CFrame)
 	local lastText, failure, finished
+	local teleported = teleportWatch(theirRoot)
+	local lighter = false -- whether they weigh less than you
+	local highest = theirRoot.Position.Y
+	local jumpedAt, leapt, stillSince -- for super jump
+	local jumpedFrom = startHeight
+
+	local function startAgain()
+		did, sent, expected = {}, {}, {}
+		lifting, calmSince, touchingSince, pushedAt, aim = nil, nil, nil, nil, nil
+		sinking, stuck, runaway, blockedSince = false, false, false, nil
+	end
 
 	local function letDrop()
 		offset, push = CFrame.new(0, -20, 0), Vector3.zero
@@ -479,7 +535,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local speed = theirRoot.AssemblyLinearVelocity
 		local height = theirRoot.Position.Y + speed.Y * R15_SEEN_LATE
 		-- What they do beyond what was expected of them is the lift that was not accounted for.
-		if touchingSince and now - touchingSince > R15_SEEN_LATE * 2 and theirRoot.Position.Y > startHeight + 1 then
+		if touchingSince and now - touchingSince > R15_SEEN_LATE * 2 and not stuck and theirRoot.Position.Y > startHeight + 1 then
 			local wrong = (speed.Y - expected[1].speed) / R15_SEEN_LATE
 			lift = math.clamp(lift + wrong * R15_LEARN_LIFT * dt, -R15_MOST_LIFT, R15_MOST_LIFT)
 		end
@@ -506,14 +562,68 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		push = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0):VectorToObjectSpace((pull - Vector3.new(0, lift, 0)) / R15_FOLLOW)
 	end
 
+	-- Waits for them to jump and makes it a higher one.
+	local function leap(now, dt)
+		local speed = theirRoot.AssemblyLinearVelocity.Y
+		if jumpedAt and not leapt then
+			local wanted = LaunchPower:Get()
+			if lighter then
+				while sent[1] and now - sent[1].at > R15_SEEN_LATE do table.remove(sent, 1) end
+				for _, past in sent do speed += past.gain end
+				local missing = wanted - speed
+				leapt = missing < 5
+				local up = math.min(LAUNCH_PUSH, missing / dt)
+				table.insert(sent, { at = now, gain = up * dt })
+				offset = CFrame.new(0, rest - R15_FOLLOW_GAP, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+				push = Vector3.new(0, (up - lift) / R15_FOLLOW, 0)
+			else
+				-- Nobody this heavy gets that fast, so you take them up to where the jump would have brought them.
+				local height, ride = predict(now, dt), math.min(wanted, R15_MOST_RIDE)
+				leapt = height - jumpedFrom > (wanted ^ 2 - ride ^ 2) / (2 * workspace.Gravity)
+				lie(ride)
+			end
+			-- Something above them, or you never got hold of them.
+			if now - jumpedAt > 1 and theirRoot.AssemblyLinearVelocity.Y < 1 then leapt = true end
+			if not leapt then return end
+		end
+		letDrop()
+		predict(now, dt)
+		stillSince = math.abs(speed) < 2 and (stillSince or now) or nil
+		if not jumpedAt and speed > JUMP_SPEED then
+			jumpedAt, leapt = now, false
+			-- By the time you get hold of them, gravity has worked on them for a while.
+			sent = {}
+			for part = 1, 10 do
+				table.insert(sent, { at = now - R15_SEEN_LATE * (1 - part / 10), gain = -workspace.Gravity * R15_SEEN_LATE / 10 })
+			end
+		elseif stillSince and now - stillSince > R15_CALM then
+			jumpedAt, jumpedFrom, startHeight = nil, theirRoot.Position.Y, theirRoot.Position.Y
+		end
+	end
+
 	local function step(dt)
 		if finished or not theirRoot.Parent then return end
 		local now = os.clock()
 		local height = theirRoot.Position.Y
 		local text
+		if teleported(dt) then
+			startHeight = standingHeight(theirRoot, feet)
+			goal = startHeight + (mode == "control" and CONTROL_CLEARANCE or 0)
+			highest = height
+			jumpedAt, leapt = nil, nil
+			startAgain()
+		end
+		if (myRoot.AssemblyMass > theirRoot.AssemblyMass) ~= lighter then
+			lighter = not lighter
+			startAgain()
+		end
+		highest = math.max(highest, height)
 		if mode == "launch" then
 			offset, push = CFrame.new(0, inside, 0), Vector3.new(0, FLING_SPEED, 0)
 			text = "rocketing"
+		elseif mode == "superJump" then
+			leap(now, dt)
+			text = "super jump for"
 		else
 			local steer = Vector3.zero
 			if mode == "elevator" then
@@ -522,13 +632,18 @@ local function carryR15(player, myRoot, mode, stillWanted)
 			else
 				steer = steeringVelocity()
 				goal = math.clamp(goal + steer.Y * dt, height - 30, height + 30)
-				stuck = calmSince ~= nil and now - calmSince > R15_CEILING_TIME and lifting > R15_CEILING_RISE
-					and math.abs(theirRoot.AssemblyLinearVelocity.Y) < 1
-				if stuck then goal = height + R15_GRIP_RISE end
 				text = "WASD, Space and Ctrl move"
 			end
+			-- They should be rising but are not, so there is something above them.
+			if goal - height > R15_CEILING_RISE and math.abs(theirRoot.AssemblyLinearVelocity.Y) < 1 then
+				blockedSince = blockedSince or now
+			else
+				blockedSince = nil
+			end
+			stuck = blockedSince ~= nil and now - blockedSince > R15_CEILING_TIME
+			if stuck and steer.Y >= 0 and mode == "control" then goal = height + R15_CEILING_RISE + 0.1 end
 			local nowHeight, nowSpeed = predict(now, dt)
-			if myRoot.AssemblyMass > theirRoot.AssemblyMass then
+			if lighter then
 				carryAlong(flat(steer), now, dt)
 			elseif flat(steer).Magnitude > 0 then
 				stepTowards(flat(steer), nowHeight, nowSpeed, now, dt)
@@ -550,40 +665,34 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		if myHumanoid:GetState() ~= Enum.HumanoidStateType.Freefall then
 			myHumanoid:ChangeState(Enum.HumanoidStateType.Freefall)
 		end
-		myRoot.CFrame = offset
-		myRoot.AssemblyLinearVelocity = push
-		myRoot.AssemblyAngularVelocity = Vector3.zero
+		placeMe(myRoot, offset, push)
 		lockTo(myRoot, theirRoot)
 	end
 	local function showTruePosition()
-		if myRoot.Parent and theirRoot.Parent then myRoot.CFrame = theirRoot.CFrame * offset end
+		if myRoot.Parent and theirRoot.Parent then placeMe(myRoot, theirRoot.CFrame * offset) end
 	end
 
-	RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Camera.Value - 10, showTruePosition)
-	local beforePhysics = RunService.Stepped:Connect(hold)
-	local afterPhysics = RunService.Heartbeat:Connect(function(dt)
+	eachFrame(showTruePosition, hold, function(dt)
 		local ok, err = pcall(function()
 			step(dt)
 			hold()
 		end)
 		if not ok then failure = failure or err end
-	end)
-	while stillWanted() and not finished and not failure and rootOf(LocalPlayer) == myRoot do
+	end, function()
+		if not stillWanted() or finished or failure or rootOf(LocalPlayer) ~= myRoot then return true end
 		if rootOf(player) ~= theirRoot then
-			finished = mode == "launch" and player.Parent == Players and "rocketed" or "lost"
+			-- Characters this far away are no longer loaded on your side.
+			local far = player.Parent == Players and highest - startHeight > OUT_OF_SIGHT
+			finished = mode == "launch" and far and "rocketed" or "lost"
 		elseif theirRoot:IsGrounded() then
-			finished = "cannot lift a seated player:"
+			finished = "cannot lift someone seated or frozen:"
 		end
-		task.wait()
-	end
-	RunService:UnbindFromRenderStep(RENDER_BIND_NAME)
-	beforePhysics:Disconnect()
-	afterPhysics:Disconnect()
+	end)
 	if failure then error(failure, 0) end
 	return (finished or "let go of") .. " " .. player.Name
 end
 
-local R15_MODES = { elevator = true, control = true, launch = true }
+local R15_MODES = { elevator = true, control = true, launch = true, superJump = true }
 
 local function carryPlayer(player, myRoot, mode, stillWanted)
 	local rig = player.Character:FindFirstChildOfClass("Humanoid").RigType
@@ -602,6 +711,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	local side = 1
 	local height, speed, history = 0, Vector3.zero, {}
 	local learned, misses = 0, {}
+	local teleported = teleportWatch(theirRoot)
 
 	local function place(height, sideways)
 		offset = CFrame.new(sideways or 0, height + fit.under, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
@@ -792,9 +902,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 	local function hold()
 		if not myRoot.Parent or not theirRoot.Parent then return end
-		myRoot.CFrame = offset
-		myRoot.AssemblyLinearVelocity = push
-		myRoot.AssemblyAngularVelocity = Vector3.zero
+		placeMe(myRoot, offset, push)
 		lockTo(myRoot, theirRoot)
 	end
 
@@ -802,7 +910,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	-- the map. So every picture is drawn with you where you really are, before the camera looks at you.
 	local function showTruePosition()
 		if not myRoot.Parent or not theirRoot.Parent then return end
-		myRoot.CFrame = theirRoot.CFrame * offset
+		placeMe(myRoot, theirRoot.CFrame * offset)
 	end
 
 	-- People face where they walk, except in shift lock. They turn faster than you can see, so the
@@ -868,8 +976,9 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		if change.Magnitude > AIR_BRAKE * dt then change = change.Unit * (AIR_BRAKE * dt) end
 		speed += change
 		height += speed.Y * dt
-		if height < ride.startHeight then
-			height = ride.startHeight
+		local ground = math.min(ride.startHeight, ride.theirHeight) -- they can be over lower ground by now
+		if height < ground then
+			height = ground
 			if speed.Y < 0 then speed = flat(speed) end
 		end
 		table.insert(history, { at = ride.now, height = height, speed = speed })
@@ -933,6 +1042,12 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		ride.now, ride.dt = os.clock(), math.max(dt, 1e-3)
 		ride.theirHeight = theirRoot.Position.Y
 		ride.theirSpeed = theirRoot.AssemblyLinearVelocity
+		if teleported(dt) then
+			ride.startHeight, ride.height = standingHeight(theirRoot, fit.feet), nil
+			ride.nextPosition, ride.nextSpeed = theirRoot.Position, Vector3.zero
+			sent, expected, history = {}, {}, {}
+			height, speed = ride.theirHeight, Vector3.zero
+		end
 		readWalk(ride.dt)
 		if not ride.sweeping then predict() end
 		chooseGrip()
@@ -943,18 +1058,14 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			predict()
 		end
 
-		local text, last = LIFT_MODES[mode](ride, dt)
-		if not text then
-			finished = last
-		elseif text ~= lastText then
+		local text = LIFT_MODES[mode](ride, dt)
+		if text ~= lastText then
 			lastText = text
 			setLiftStatus(text .. " " .. player.Name)
 		end
 	end
 
-	RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Camera.Value - 10, showTruePosition)
-	local beforePhysics = RunService.Stepped:Connect(hold)
-	local afterPhysics = RunService.Heartbeat:Connect(function(dt)
+	eachFrame(showTruePosition, hold, function(dt)
 		local ok, err = pcall(function()
 			step(dt)
 			hold()
@@ -963,20 +1074,16 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			failure = failure or err
 			finished = "error"
 		end
-	end)
-	while stillWanted() and not finished and rootOf(LocalPlayer) == myRoot do
+	end, function()
+		if not stillWanted() or finished or rootOf(LocalPlayer) ~= myRoot then return true end
 		if rootOf(player) ~= theirRoot then
 			-- Characters this far away are no longer loaded on your side.
 			local tooFar = player.Parent == Players and ride.theirHeight and ride.theirHeight - ride.startHeight > OUT_OF_SIGHT
 			finished = tooFar and (mode == "launch" and "rocketed" or "too high up to hold on to, let go of") or "lost"
 		elseif theirRoot:IsGrounded() then
-			finished = "cannot lift a seated player:"
+			finished = "cannot lift someone seated or frozen:"
 		end
-		task.wait()
-	end
-	RunService:UnbindFromRenderStep(RENDER_BIND_NAME)
-	beforePhysics:Disconnect()
-	afterPhysics:Disconnect()
+	end)
 	if failure then error(failure, 0) end
 	return (finished or "let go of") .. " " .. player.Name
 end
@@ -995,28 +1102,23 @@ local function flingAway(player, myRoot, stillWanted, setStatus)
 		local height = FLING_LOWEST + frame % 4 * FLING_STEP + fit.under
 		offset = CFrame.new(math.sin(frame) * FLING_CIRCLE, height, math.cos(frame) * FLING_CIRCLE)
 			* CFrame.Angles(-math.pi / 2, 0, 0)
-		myRoot.CFrame = offset
-		myRoot.AssemblyLinearVelocity = Vector3.new(0, FLING_SPEED, 0)
-		myRoot.AssemblyAngularVelocity = Vector3.zero
+		placeMe(myRoot, offset, Vector3.new(0, FLING_SPEED, 0))
 		lockTo(myRoot, theirRoot)
 	end
 	local function showTruePosition()
-		if myRoot.Parent then myRoot.CFrame = theirRoot.CFrame * offset end
+		if myRoot.Parent then placeMe(myRoot, theirRoot.CFrame * offset) end
 	end
 
 	setStatus("flinging " .. player.Name)
-	RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Camera.Value - 10, showTruePosition)
-	local beforePhysics = RunService.Stepped:Connect(hold)
-	local afterPhysics = RunService.Heartbeat:Connect(hold)
-	while stillWanted() and not result and rootOf(LocalPlayer) == myRoot do
-		task.wait()
+	eachFrame(showTruePosition, hold, hold, function()
+		if not stillWanted() or result or rootOf(LocalPlayer) ~= myRoot then return true end
 		local root = rootOf(player)
 		if theirRoot.Parent and theirRoot.AssemblyLinearVelocity.Magnitude > FLUNG_SPEED and not fast then
 			fast = true
 			setStatus("flung, still speeding up " .. player.Name)
 		end
 		if theirRoot.Parent and theirRoot:IsGrounded() then
-			result = "cannot fling a seated player:"
+			result = "cannot fling someone seated or frozen:"
 		elseif player.Parent ~= Players or (root and root ~= theirRoot) or (not root and not fast) then
 			result = fast and "flung" or "lost"
 		elseif not fast and os.clock() - started > FLING_PATIENCE then
@@ -1024,10 +1126,7 @@ local function flingAway(player, myRoot, stillWanted, setStatus)
 		elseif os.clock() - started > FLING_HOLD then
 			result = "flung"
 		end
-	end
-	RunService:UnbindFromRenderStep(RENDER_BIND_NAME)
-	beforePhysics:Disconnect()
-	afterPhysics:Disconnect()
+	end)
 	return (result or fast and "flung" or "let go of") .. " " .. player.Name
 end
 
@@ -1065,10 +1164,14 @@ local function lockOnto(player, use)
 		use.setStatus("still returning you, try again")
 		return
 	end
-	if not stillWanted() then return end
+	if not stillWanted() then
+		if latestRuns[use.setStatus] == run then use.setStatus("off") end
+		return
+	end
 
 	busy = true
-	local result, myRoot, home, myHumanoid, stopSpectating
+	local result, myRoot, myHumanoid, stopSpectating, couldSit
+	home, placedAt = nil, nil
 	local ok, err = pcall(function()
 		if not leaveSeat() or not rootOf(LocalPlayer) then
 			result = "your character cannot move right now"
@@ -1082,6 +1185,7 @@ local function lockOnto(player, use)
 		myRoot = rootOf(LocalPlayer)
 		home = myRoot.CFrame
 		myHumanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		couldSit = myHumanoid:GetStateEnabled(Enum.HumanoidStateType.Seated)
 		myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
 		myHumanoid.PlatformStand = true
 		if use.spectate then stopSpectating = spectate(player) end
@@ -1091,12 +1195,10 @@ local function lockOnto(player, use)
 	if myHumanoid then
 		myHumanoid.PlatformStand = false
 	end
-	local homeOk, homeError = pcall(function()
-		if myRoot and myRoot.Parent then lockTo(myRoot, nil) end
-		returnHome(myRoot, home)
-	end)
-	if stopSpectating then stopSpectating() end
-	if myHumanoid then myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end
+	if myRoot and myRoot.Parent then pcall(lockTo, myRoot, nil) end
+	local homeOk, homeError = pcall(returnHome, myRoot, home)
+	if stopSpectating then pcall(stopSpectating) end
+	if couldSit then myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end
 	busy = false
 	if not ok or not homeOk then
 		warn("[Andys Weld Hub]: " .. tostring(ok and homeError or err))
@@ -1152,7 +1254,7 @@ for _, entry in {
 end
 FitAvatar = LiftSection:CreateToggle({
 	Name = "Fit to avatar",
-	Description = "Measures R15, tall, short and wide bodies",
+	Description = "For R6 players, jumps and the fling. R15 lifts always measure",
 	Default = true,
 	Flag = "FitAvatar",
 })
