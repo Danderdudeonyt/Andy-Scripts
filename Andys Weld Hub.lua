@@ -47,6 +47,7 @@ local HEIGHT_TRIM = 0.3 -- how fast a steady error in height is corrected
 local TRUST_SPEED = 4 -- how fast the calculated player is corrected by the one you see, per second
 local TRUST_HEIGHT = 4
 local LEARN_PUSH = 2 -- how fast a lift learns that its kicks are stronger or weaker than expected
+local LEARN_DRIFT = 0.5 -- how fast a lift learns that they are pushed harder or softer than expected
 local MOST_LEARNED = 60 -- studs per second squared
 local AIR_BRAKE = 115 -- studs per second squared towards their walking speed while nothing is under them
 local AIR_LOSS = 12 -- studs per second the air takes back between two kicks, averaged
@@ -275,6 +276,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	local ride = { startHeight = standingHeight(theirRoot, fit.feet), startedAt = os.clock() }
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local sent = {} -- what you did to them that you cannot see yet
+	local expected = {} -- how fast you thought they would be by the time you see it
 	local backwards = Vector3.new(0, 0, 1)
 	local finished, lastText, failure
 	-- For the kicks: where they are right now, corrected by what you see. History is what it was before.
@@ -326,6 +328,19 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		push += Vector3.new(0, (acceleration - SNUG * PUSH_PER_STUD) / PUSH_PER_SPEED, 0)
 	end
 
+	-- Not everyone is pushed exactly as hard as measured. What they do beyond what was expected of them one
+	-- delay ago is taken off the next pushes.
+	function ride:learnDrift()
+		table.insert(expected, { at = self.now, speed = self.nextSpeed.Y })
+		while expected[2] and expected[2].at <= self.now - liftDelay do table.remove(expected, 1) end
+		local past = expected[1]
+		if past.at <= self.now - liftDelay and not self:onGround() then
+			local wrong = (self.theirSpeed.Y - past.speed) / liftDelay
+			self.drift = math.clamp((self.drift or 0) + wrong * LEARN_DRIFT * self.dt, -MOST_LEARNED, MOST_LEARNED)
+		end
+		return self.drift or 0
+	end
+
 	-- Stays under their feet the whole time.
 	local function carry(self, height, wanted)
 		if self.now - self.startedAt < LOCK_TIME then
@@ -344,10 +359,11 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			self.pushedAt = nil
 		end
 
+		local drift = self:learnDrift()
 		local climb = math.clamp((height - self.nextPosition.Y) * 1.2, -25, ELEVATOR_SPEED)
 		local up = math.clamp((climb - self.nextSpeed.Y) * 2.5, -100, 120)
 		remember(up, slideUnder(((wanted or Vector3.zero) - flat(self.nextSpeed)) * 2))
-		pushVertically(up)
+		pushVertically(up - drift)
 	end
 
 	-- A floor below them that comes and goes, so they can jump from it but not run off on it.
@@ -572,7 +588,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	-- Spreads what the kicks still do to them over the time you will see it in.
 	local function startContact()
 		ride.sweeping = false
-		sent = {}
+		sent, expected = {}, {}
 		local parts = 10
 		for part = 1, parts do
 			table.insert(sent, {
