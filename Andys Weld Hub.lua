@@ -95,6 +95,9 @@ local R15_LEAST_DROP, R15_MOST_DROP = 0.08, 0.45 -- seconds
 -- They only ever rise on you, so going down is letting them drop and catching them again.
 local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you let them drop
 local R15_SINK_DROP, R15_SINK_CATCH = 0.15, 0.12 -- seconds
+-- Near the wanted height one drop is enough, so you wait to see it before the next one.
+local R15_FAR, R15_NEAR_CATCH = 8, 0.45 -- studs, seconds
+local R15_SEEN_LATE = 0.3 -- seconds until you see what you did to them
 local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs for the launch
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
 -- Holding on is what makes them faster: about 350000 studs per second more every second.
@@ -325,7 +328,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local startHeight = standingHeight(theirRoot, feet)
 	local goal = startHeight + (mode == "control" and CONTROL_CLEARANCE or 0)
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
-	local sinking = false
+	local sinking, sinkStart = false, 0
 	local cycleStart, dropTime, leanOffset, leanPush
 	local startYaw = yawOf(theirRoot.CFrame)
 	local lastText, failure, finished
@@ -402,13 +405,16 @@ local function carryR15(player, myRoot, mode, stillWanted)
 				goal = math.clamp(goal + steer.Y * dt, height - 30, height + 30)
 				text = "WASD, Space and Ctrl move"
 			end
-			local up = math.clamp((goal - height) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
-			sinking = height > goal + (sinking and 0.3 or R15_TOO_HIGH)
+			local soon = height + math.clamp(theirRoot.AssemblyLinearVelocity.Y, -60, 60) * R15_SEEN_LATE
+			local up = math.clamp((goal - soon) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
+			sinking = soon > goal + (sinking and 0.3 or R15_TOO_HIGH)
 			if flat(steer).Magnitude > 0 then
 				shove(flat(steer), height, now)
 			else
 				lie(up)
-				if sinking and now % (R15_SINK_DROP + R15_SINK_CATCH) < R15_SINK_DROP then letDrop() end
+				local catchTime = soon > goal + R15_FAR and R15_SINK_CATCH or R15_NEAR_CATCH
+				if sinking and now - sinkStart >= R15_SINK_DROP + catchTime then sinkStart = now end
+				if now - sinkStart < R15_SINK_DROP then letDrop() end
 			end
 		end
 		if text ~= lastText then
