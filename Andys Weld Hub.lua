@@ -98,6 +98,10 @@ local R15_SINK_DROP, R15_SINK_CATCH = 0.15, 0.12 -- seconds
 -- Near the wanted height one drop is enough, so you wait to see it before the next one.
 local R15_FAR, R15_NEAR_CATCH = 8, 0.45 -- studs, seconds
 local R15_SEEN_LATE = 0.3 -- seconds until you see what you did to them
+-- A floor only carries players who weigh less than it. Those follow your speed, so you ride them smoothly instead of
+-- pushing and dropping.
+local R15_FOLLOW = 105 -- studs per second squared for every stud per second you move
+local R15_FOLLOW_GAIN, R15_MOST_FOLLOW = 4, 250 -- per second, studs per second squared
 local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs for the launch
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
 -- Holding on is what makes them faster: about 350000 studs per second more every second.
@@ -329,6 +333,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local goal = startHeight + (mode == "control" and CONTROL_CLEARANCE or 0)
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local sinking, sinkStart = false, 0
+	local sent = {} -- speed you gave them that you cannot see yet
 	local cycleStart, dropTime, leanOffset, leanPush
 	local startYaw = yawOf(theirRoot.CFrame)
 	local lastText, failure, finished
@@ -387,6 +392,24 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		end
 	end
 
+	local function carryAlong(wanted, now, dt)
+		while sent[1] and now - sent[1].at > R15_SEEN_LATE do table.remove(sent, 1) end
+		local speed = theirRoot.AssemblyLinearVelocity
+		local height = theirRoot.Position.Y + speed.Y * R15_SEEN_LATE
+		for _, past in sent do
+			speed += past.gain
+			height += past.gain.Y * (R15_SEEN_LATE - (now - past.at))
+		end
+		local up = math.clamp((goal - height) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
+		local pull = (wanted + Vector3.new(0, up, 0) - speed) * R15_FOLLOW_GAIN
+		if pull.Magnitude > R15_MOST_FOLLOW then pull = pull.Unit * R15_MOST_FOLLOW end
+		table.insert(sent, { at = now, gain = pull * dt })
+		offset = CFrame.new(0, rest, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+		-- What you send counts from where they face.
+		push = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0):VectorToObjectSpace(pull / R15_FOLLOW)
+		cycleStart = nil
+	end
+
 	local function step(dt)
 		if finished or not theirRoot.Parent then return end
 		local now = os.clock()
@@ -408,7 +431,9 @@ local function carryR15(player, myRoot, mode, stillWanted)
 			local soon = height + math.clamp(theirRoot.AssemblyLinearVelocity.Y, -60, 60) * R15_SEEN_LATE
 			local up = math.clamp((goal - soon) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
 			sinking = soon > goal + (sinking and 0.3 or R15_TOO_HIGH)
-			if flat(steer).Magnitude > 0 then
+			if myRoot.AssemblyMass > theirRoot.AssemblyMass then
+				carryAlong(flat(steer), now, dt)
+			elseif flat(steer).Magnitude > 0 then
 				shove(flat(steer), height, now)
 			else
 				lie(up)
