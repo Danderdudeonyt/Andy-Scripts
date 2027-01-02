@@ -86,13 +86,14 @@ local PUSH_PER_STUD = 2300 -- studs per second squared for every stud you overla
 local LOCK_TIME = 0.5 -- seconds until they see you under them, before anything else starts
 local SPEED_UP_TIME = 0.07 -- seconds before a push shows as movement
 local DROP_TIME = 0.1 -- seconds of a small gap under their feet; positions are sent about every 0.05, so less gets lost
-local DROP_SPEED = 32 -- studs per second they lose in that time
+local DROP_SPEED = 22 -- studs per second they lose in that time
 local MOST_SIDE_PUSH = 300 -- studs per second squared
 local SIDE_SPEED = 1 / 60 -- sideways speed to send for every stud per second squared of push
 local WALKING_ON_GROUND = 8 -- studs per second at which they count as walking
 local WALKING_IN_AIR = 50 -- same, faster than you ever steer them
 local KICK_OVERLAP = 0.5 -- studs
 local KICK_TIME = 0.1 -- seconds, same as above
+local GROUND_KICK_TIME = 0.15 -- seconds; the ground takes some of it
 local KICK_SPEED = 115 -- studs per second a kick gives them
 local TOO_FAST = 100 -- studs per second sideways; they are dropped, because landing stops them
 local KICK_REST = -6 -- studs; where you wait between kicks
@@ -1447,7 +1448,9 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 		local away = height - self.nextPosition.Y
 		if self.walks then
-			if kickLeft <= 0 and theirWalk < TOO_FAST and self.nextSpeed.Y < math.clamp(away * 1.2, -30, 75) - KICK_SPEED / 2 then kickLeft = KICK_TIME end
+			if kickLeft <= 0 and theirWalk < TOO_FAST and self.nextSpeed.Y < math.clamp(away * 1.2, -30, 75) - KICK_SPEED / 2 then
+				kickLeft = self.nextPosition.Y < self.startHeight + 2 and GROUND_KICK_TIME or KICK_TIME
+			end
 			local kicking = kickLeft > 0
 			kickLeft -= self.dt
 			if kicking then
