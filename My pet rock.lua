@@ -70,6 +70,8 @@ local BRING_DISTANCE = 12 -- studs from you at which a player counts as brought
 local BRING_TIMEOUT = 10 -- seconds per player, on top of twice the time the distance needs
 local BRING_DELAY = 0.5 -- seconds other players see the rock late
 local BRING_UNDERCUT = 6 -- studs the rock's middle stays below a player's, so it never presses them through the floor
+local BRING_JUMP_MEMORY = 1 -- seconds the rock stays as high as someone jumped, so they never land on its round top
+local BRING_MOST_RISE = 30 -- studs the rock follows someone up
 local BRING_PATIENCE = 1 -- seconds the rock may be ahead of a player before it goes behind them again
 local BRING_OVERLAP = 20 -- studs the rock may run into a player who is not moving
 local BRING_LEAD = 0.8 -- seconds the rock may be ahead of a player who is moving
@@ -938,6 +940,7 @@ local function pushToMe(player, handle, stillWanted)
 	local last = os.clock()
 	local standing
 	local trail = {} -- { time, front } of the last BRING_PATIENCE seconds
+	local jumps = {} -- { time, rise } of the last BRING_JUMP_MEMORY seconds
 
 	while stillWanted() and not (deadline and os.clock() > deadline) do
 		local myRoot, theirRoot = rootOf(LocalPlayer), rootOf(player)
@@ -980,9 +983,13 @@ local function pushToMe(player, handle, stillWanted)
 		local sideways = velocity - away * velocity:Dot(away)
 		if distance > BRING_DISTANCE then away = (offset + sideways * BRING_DELAY).Unit end
 		standing = standingHeight(theirRoot.Position) or standing or theirRoot.Position.Y
+		table.insert(jumps, { time = now, rise = math.clamp(theirRoot.Position.Y - standing, 0, BRING_MOST_RISE) })
+		while now - jumps[1].time > BRING_JUMP_MEMORY do table.remove(jumps, 1) end
+		local rise = 0
+		for _, jump in jumps do rise = math.max(rise, jump.rise) end
 		local center = myRoot.Position + away * (front + radius)
 		rockGoal = {
-			cframe = CFrame.new(center.X, math.min(theirRoot.Position.Y, standing) - BRING_UNDERCUT, center.Z),
+			cframe = CFrame.new(center.X, math.min(theirRoot.Position.Y, standing) + rise - BRING_UNDERCUT, center.Z),
 			velocity = away * -speed,
 		}
 		RunService.Heartbeat:Wait()
