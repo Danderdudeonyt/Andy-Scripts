@@ -61,7 +61,8 @@ local BRING_DISTANCE = 12 -- studs from you at which a player counts as brought
 local BRING_TIMEOUT = 10 -- seconds per player, on top of twice the time the distance needs
 local BRING_DELAY = 0.5 -- seconds other players see the rock late
 local BRING_UNDERCUT = 6 -- studs the rock's middle stays below a player's, so it never presses them through the floor
-local BRING_SLIP = 5 + BRING_SPEED * 1.1 -- studs a player may fall behind the rock's front before it goes behind them again; they see it up to a second late
+local BRING_PATIENCE = 1 -- seconds the rock may be ahead of a player before it goes behind them again
+local BRING_SLIP = 15 -- studs they may lag beyond that
 local BRING_RANGE = 2000 -- studs
 local OVERHEAD_GAP = 70 -- studs between you and the underside of your held rock
 local LONG_ROPE = 5000 -- studs
@@ -905,6 +906,7 @@ local function pushToMe(player, handle, stillWanted)
 	local front -- studs left between the rock's front edge and you
 	local last = os.clock()
 	local standing
+	local trail = {} -- { time, front } of the last BRING_PATIENCE seconds
 
 	while stillWanted() and not (deadline and os.clock() > deadline) do
 		local myRoot, theirRoot = rootOf(LocalPlayer), rootOf(player)
@@ -917,9 +919,15 @@ local function pushToMe(player, handle, stillWanted)
 		local now = os.clock()
 		deadline = deadline or now + BRING_TIMEOUT + 2 * distance / BRING_SPEED
 		local away = offset.Unit
-		if not front or distance > front + BRING_SLIP or distance < front - BRING_SLIP then front = distance + 6 end
+		while trail[2] and now - trail[2].time >= BRING_PATIENCE do table.remove(trail, 1) end
+		local leftBehind = trail[1] and now - trail[1].time >= BRING_PATIENCE and distance > trail[1].front + BRING_SLIP
+		if not front or leftBehind or distance < front - BRING_SLIP then
+			front = distance + 6
+			table.clear(trail)
+		end
 		local speed = math.clamp(front * 1.5, BRING_ARRIVAL_SPEED, BRING_SPEED)
-		front = math.max(front - speed * (now - last), BRING_DISTANCE - 2)
+		front = math.max(front - speed * (now - last), BRING_DISTANCE - 8)
+		table.insert(trail, { time = now, front = front })
 		last = now
 
 		-- Aims at where they will be once they see the rock, or its round side rolls them off course.
