@@ -76,6 +76,7 @@ local SPIN_LEAD = 0.3 -- seconds; sweeps up to this far ahead of a moving player
 local SPIN_TIMEOUT = 4 -- seconds per player
 local SPIN_FLUNG_SPEED = 250 -- studs per second at which a player counts as flung
 local SPIN_FLUNG_DISTANCE = 60 -- studs away from where they stood, same
+local SPIN_CONFIRM = 0.25 -- seconds they have to keep that speed; a single spike is not a fling
 local SPIN_RETURN = 0.3 -- seconds you are held still back at your old spot
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
 
@@ -1139,9 +1140,14 @@ local function spinInto(player, myRoot, rotation, stillWanted)
 	local theirRoot = rootOf(player)
 	local start = theirRoot.Position
 	local startedFling = os.clock()
+	local flyingSince
 
 	local function place()
-		if not myRoot.Parent or not theirRoot.Parent then return end
+		if not myRoot.Parent then return end
+		if flyingSince or not theirRoot.Parent then
+			myRoot.AssemblyLinearVelocity = Vector3.zero
+			return
+		end
 		local lead = SPIN_LEAD * (0.5 + 0.5 * math.sin((os.clock() - startedFling) * 12))
 		myRoot.CFrame = CFrame.new(theirRoot.Position + theirRoot.AssemblyLinearVelocity * lead) * rotation
 		myRoot.AssemblyLinearVelocity = Vector3.zero
@@ -1163,10 +1169,18 @@ local function spinInto(player, myRoot, rotation, stillWanted)
 			flung = player.Parent == Players
 			break
 		end
-		if theirRoot.AssemblyLinearVelocity.Magnitude > SPIN_FLUNG_SPEED
-			or (theirRoot.Position - start).Magnitude > SPIN_FLUNG_DISTANCE then
+		if (theirRoot.Position - start).Magnitude > SPIN_FLUNG_DISTANCE then
 			flung = true
 			break
+		end
+		if theirRoot.AssemblyLinearVelocity.Magnitude > SPIN_FLUNG_SPEED then
+			flyingSince = flyingSince or os.clock()
+			if os.clock() - flyingSince >= SPIN_CONFIRM then
+				flung = true
+				break
+			end
+		else
+			flyingSince = nil
 		end
 		task.wait()
 	end
