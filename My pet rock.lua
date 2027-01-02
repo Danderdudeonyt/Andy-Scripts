@@ -84,29 +84,32 @@ local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand 
 local LIFT_DELAY = 0.5 -- seconds between you pushing and seeing them move, until a lift has measured it
 local LOCK_TIME = 0.5 -- seconds until they see you under them, before anything else starts
 local SPEED_UP_TIME = 0.03 -- seconds before a push shows as movement
-local KICK_OVERLAP = 0.5 -- studs
-local KICK_TIME = 0.067 -- seconds; positions are sent about every 0.05, so shorter kicks get lost
-local KICK_PERIOD = 0.13 -- seconds between the starts of two kicks, at least
-local KICK_SPEED = 38 -- studs per second a kick gives them
-local HARD_KICK_OVERLAP = 1 -- studs; for launching
-local HARD_KICK_SPEED = 160
-local KICK_REST = -20 -- studs; where you wait between kicks. At -6 you still count as a floor they run on
+-- A kick is you sweeping past under their feet, from one side of them to the other. Resting under them
+-- would do too, but when a position arrives late they see you stay there, and that throws them far up.
+local SWEEP_HEIGHT = -3 -- studs; half a stud into their feet
+local SWEEP_REACH = 6 -- studs to either side
+local KICK_SPEED = 39 -- studs per second a sweep gives them
+local HARD_REACH = 3 -- a shorter sweep is slower, which kicks harder
+local HARD_KICK_SPEED = 91
+local KICK_TIME = 0.067 -- seconds
+local KICK_CONTACT = 0.03 -- seconds of that in which they really touch you
+local KICK_PERIOD = 0.13 -- seconds between two kicks, at least; positions are sent about every 0.05
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second the floor moves under their feet
-local SIDE_CAUTION = 0.35 -- how much of a wrong sideways speed one kick corrects
+local SIDE_CAUTION = 0.6 -- how much of a wrong sideways speed one kick corrects
 local MOST_SIDE_KICK = 25 -- studs per second
 local LEARN_SPEED = 3 -- how fast a lift learns that its kicks are stronger or weaker than expected
 local LEARN_PUSH = 4
 local MOST_LEARNED = 150 -- studs per second squared
 local AIR_BRAKE = 115 -- studs per second squared towards their walking speed while nothing is under them
 local TURN_TIME = 0.4 -- seconds to believe they walk in another direction than they face
-local AIR_LOSS = 9 -- studs per second the air takes back between two kicks, averaged
+local AIR_LOSS = 15 -- studs per second the air takes back between two kicks, averaged
 local AIR_FLOOR_TIME = 0.1 -- seconds the mid-air floor is there, and then gone again
 local ELEVATOR_SPEED = 30 -- studs per second
 local LAUNCH_TIMEOUT = 5 -- seconds
 local LAUNCHED_HEIGHT = 15 -- studs
 local JUMP_SPEED = 15 -- studs per second up at which they count as jumping
 local CONTROL_SPEED = 30
-local CONTROL_CLEARANCE = 8 -- studs off the ground to start from
+local CONTROL_CLEARANCE = 12 -- studs off the ground to start from
 local AIR_FLOOR = -3.8 -- studs; close enough to jump from, too far to stand on
 local LID_OFFSET = 2.2 -- studs; overlaps their head, which pushes them back down
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
@@ -1360,7 +1363,8 @@ local LIFT_MODES = {
 			ride.thrown = ride:launch()
 			return "super jump for"
 		end
-		ride:away()
+		ride:beside(HARD_REACH)
+		ride:coast()
 		if not ride.jumpedAt and ride.theirSpeed.Y > JUMP_SPEED then
 			ride.jumpedAt = ride.now
 		elseif ride.jumpedAt and ride.now - ride.jumpedAt > 2 and math.abs(ride.theirSpeed.Y) < 2 then
@@ -1384,14 +1388,15 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	local theirRoot = rootOf(player)
 	local theirHumanoid = player.Character:FindFirstChildOfClass("Humanoid")
 	local ride = { startHeight = theirRoot.Position.Y, startedAt = os.clock() }
-	local offset, push, spin = CFrame.new(0, -20, 0), Vector3.zero, 0
+	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
+	local side = 1
 	local sent = {} -- what you did to them that you cannot see yet
 	local backwards = Vector3.new(0, 0, 1)
 	local seenSpeed, learned = 0, 0
 	local finished, lastText, failure
 
-	local function place(height)
-		offset = CFrame.new(0, height, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+	local function place(height, sideways)
+		offset = CFrame.new(sideways or 0, height, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
 	end
 
 	local function remember(acceleration, dt)
@@ -1400,12 +1405,28 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 	function ride:at(height)
 		place(height)
-		push, spin = Vector3.zero, 0
+		push = Vector3.zero
 	end
 
 	function ride:away()
-		self:at(KICK_REST)
+		self:at(-20)
 		remember(Vector3.new(0, -workspace.Gravity, 0), self.dt)
+	end
+
+	-- Beside them, touching nothing. Changing sides is what kicks.
+	function ride:beside(reach) place(SWEEP_HEIGHT, side * reach) end
+
+	function ride:canKick() return self.now - (self.kickedAt or 0) >= KICK_PERIOD end
+
+	function ride:kick(speed, grip)
+		side = -side
+		self.kickedAt = self.now
+		self.kickPush = Vector3.new(0, speed / KICK_TIME, 0) + grip
+	end
+
+	function ride:coast()
+		local kicking = self.kickedAt and self.now - self.kickedAt < KICK_TIME
+		remember(Vector3.new(0, -workspace.Gravity, 0) + (kicking and self.kickPush or Vector3.zero), self.dt)
 	end
 
 	-- Their feet push off against you, and since you move along with them, every step would make them
@@ -1421,19 +1442,16 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			change += lost
 			if change.Magnitude > MOST_SIDE_KICK then change = change.Unit * MOST_SIDE_KICK end
 		end
-		local acceleration = change * (1 / KICK_TIME)
-		push = ride.treadmill + theirRoot.CFrame.Rotation:VectorToObjectSpace(acceleration * (1 / FLOOR_GRIP))
-		spin = 0
-		return acceleration
+		push = ride.treadmill + theirRoot.CFrame.Rotation:VectorToObjectSpace(change * (1 / (KICK_CONTACT * FLOOR_GRIP)))
+		return change * (1 / KICK_TIME)
 	end
 
 	-- Carries them with short kicks. In between nothing is under them, and there the game itself keeps
 	-- them at walking speed, so a step you could not see in time does little.
 	function ride:fly(height, wanted)
-		if self.now - self.startedAt < LOCK_TIME then
-			self:at(KICK_REST)
-			return
-		end
+		self.reach = self.reach or SWEEP_REACH
+		self:beside(self.reach)
+		if self.now - self.startedAt < LOCK_TIME then return end
 		if self.firstKick and self.theirSpeed.Y > 5 then
 			liftDelay = math.clamp(self.now - self.firstKick - SPEED_UP_TIME, 0.2, 0.8)
 			self.firstKick = nil
@@ -1441,19 +1459,14 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 		local climb = math.clamp((height - self.nextPosition.Y) * 1.2, -25, ELEVATOR_SPEED)
 		local onGround = self.nextPosition.Y < self.startHeight + 1 and climb > 0
-		if self.now - (self.kickedAt or 0) >= KICK_PERIOD and (onGround or self.nextSpeed.Y < climb - KICK_SPEED / 2) then
+		if self:canKick() and (onGround or self.nextSpeed.Y < climb - KICK_SPEED / 2) then
 			if not self.kickedAt and math.abs(self.theirSpeed.Y) < 2 then self.firstKick = self.now end
-			self.kickedAt = self.now
-			self.grip = pushSideways(wanted)
+			local sinking = climb - self.nextSpeed.Y > HARD_KICK_SPEED * 0.8
+			self.reach = sinking and HARD_REACH or SWEEP_REACH
+			self:kick(sinking and HARD_KICK_SPEED or KICK_SPEED, pushSideways(wanted))
+			self:beside(self.reach)
 		end
-		local up = -workspace.Gravity
-		if self.kickedAt and self.now - self.kickedAt < KICK_TIME then
-			place(KICK_OVERLAP - STANDING_ON_YOU)
-			remember(self.grip + Vector3.new(0, up + KICK_SPEED / KICK_TIME, 0), self.dt)
-		else
-			place(KICK_REST)
-			remember(Vector3.new(0, up, 0), self.dt)
-		end
+		self:coast()
 	end
 
 	-- A floor below them that comes and goes, so they can jump from it but not run off on it.
@@ -1468,24 +1481,13 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 	-- Returns true once they have been kicked to full speed.
 	function ride:launch()
-		local sinceKick = self.now - (self.kickedAt or 0)
-		if sinceKick >= KICK_PERIOD then
-			local missing = LaunchPower:Get() - self.nextSpeed.Y
-			if missing < KICK_SPEED then
-				self:away()
-				return true
-			end
-			self.kickedAt, sinceKick = self.now, 0
-			self.power = math.min(missing, HARD_KICK_SPEED)
-			pushSideways()
+		self:beside(HARD_REACH)
+		if self:canKick() and self.now - self.startedAt >= LOCK_TIME then
+			if LaunchPower:Get() - self.nextSpeed.Y < HARD_KICK_SPEED / 2 then return true end
+			self:kick(HARD_KICK_SPEED, pushSideways())
+			self:beside(HARD_REACH)
 		end
-		if sinceKick < KICK_TIME then
-			place(KICK_OVERLAP + (HARD_KICK_OVERLAP - KICK_OVERLAP) * (self.power - KICK_SPEED) / (HARD_KICK_SPEED - KICK_SPEED) - STANDING_ON_YOU)
-			remember(Vector3.new(0, self.power / KICK_TIME - workspace.Gravity, 0), self.dt)
-		else
-			place(KICK_REST)
-			remember(Vector3.new(0, -workspace.Gravity, 0), self.dt)
-		end
+		self:coast()
 		return false
 	end
 
@@ -1493,7 +1495,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		if not myRoot.Parent or not theirRoot.Parent then return end
 		myRoot.CFrame = offset
 		myRoot.AssemblyLinearVelocity = push
-		myRoot.AssemblyAngularVelocity = Vector3.new(0, spin, 0)
+		myRoot.AssemblyAngularVelocity = Vector3.zero
 		lockTo(myRoot, theirRoot)
 	end
 
