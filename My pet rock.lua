@@ -83,9 +83,10 @@ local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand 
 -- How a player moves while you are locked under their feet, measured in this game.
 local LIFT_DELAY = 0.5 -- seconds between you pushing and seeing them move, until a lift has measured it
 local PUSH_PER_STUD = 2300 -- studs per second squared for every stud you overlap their feet
+local LOCK_TIME = 0.5 -- seconds until they see you under them, before anything else starts
 local SPEED_UP_TIME = 0.07 -- seconds before a push shows as movement
 local DROP_TIME = 0.1 -- seconds of a small gap under their feet; positions are sent about every 0.05, so less gets lost
-local DROP_SPEED = 22 -- studs per second they lose in that time
+local DROP_SPEED = 32 -- studs per second they lose in that time
 local MOST_SIDE_PUSH = 300 -- studs per second squared
 local SIDE_SPEED = 1 / 60 -- sideways speed to send for every stud per second squared of push
 local WALKING_ON_GROUND = 8 -- studs per second at which they count as walking
@@ -93,7 +94,7 @@ local WALKING_IN_AIR = 50 -- same, faster than you ever steer them
 local KICK_OVERLAP = 0.5 -- studs
 local KICK_TIME = 0.1 -- seconds, same as above
 local KICK_SPEED = 115 -- studs per second a kick gives them
-local TOO_FAST = 150 -- studs per second sideways; they are dropped, because landing stops them
+local TOO_FAST = 100 -- studs per second sideways; they are dropped, because landing stops them
 local KICK_REST = -6 -- studs; where you wait between kicks
 local ELEVATOR_SPEED = 30 -- studs per second
 local LAUNCH_PUSH = 400 -- studs per second squared
@@ -1432,11 +1433,15 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		-- In the air the game slows them down by itself, so someone who walks is kept up with short kicks.
 		local theirWalk = flat(self.theirSpeed).Magnitude
 		if theirWalk > (self.flying and WALKING_IN_AIR or WALKING_ON_GROUND) then self.walks = true end
+		if self.now - self.startedAt < LOCK_TIME then
+			self:at(self.walks and KICK_REST or -STANDING_ON_YOU)
+			return
+		end
 		if not self.flying then
 			self.flying = true
 			if math.abs(self.theirSpeed.Y) < 2 then self.pushedAt = self.now end
 		elseif self.pushedAt and self.theirSpeed.Y > 5 then
-			liftDelay = math.clamp(self.now - self.pushedAt - SPEED_UP_TIME, 0.15, 0.9)
+			liftDelay = math.clamp(self.now - self.pushedAt - SPEED_UP_TIME, 0.2, 0.8)
 			self.pushedAt = nil
 		end
 
