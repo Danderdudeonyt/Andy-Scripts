@@ -1,6 +1,14 @@
 if not game:IsLoaded() then game.Loaded:Wait() end
 
-local SN = loadstring(game:HttpGet("https://scriptnow.net/ui/v1.luau"))()
+-- The menu library closes the menu that was opened before. Andys Weld Hub's may stay open next to this one.
+local function loadMenuLibrary(mine, neighbour)
+	local shared = type(getgenv) == "function" and getgenv() or _G
+	if shared[mine] then pcall(shared[mine].Reset, shared[mine]) end
+	if shared[neighbour] and shared.__ScriptNowUI == shared[neighbour] then shared.__ScriptNowUI = nil end
+	shared[mine] = loadstring(game:HttpGet("https://scriptnow.net/ui/v1.luau"))()
+	return shared[mine]
+end
+local SN = loadMenuLibrary("RockGrabberMenu", "WeldHubMenu")
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
