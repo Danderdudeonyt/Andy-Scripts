@@ -90,6 +90,8 @@ local R15_STEP_BASE, R15_STEP_ROOT, R15_FRONT_EXTRA = 0.5, 1.6, 1.15
 local R15_SHORTEST_STEP, R15_LONGEST_STEP = 3, 16 -- studs
 local R15_STEP_PAUSE = 0.45 -- seconds after a push until you have seen where it got them
 local R15_CALM = 0.2 -- seconds you hold them before a push. Pushed while falling they shoot off
+local R15_BACK_OFF = 0.1 -- seconds you leave them before a push. Turning right under them knocks them over
+local R15_UPRIGHT = 0.95 -- how upright they have to be for a push, 1 is completely
 local R15_FOOT_OUT = 0.3 -- studs your lower end is away from under their middle. Further out lifts and moves them less
 local R15_PRESS, R15_REACH = 0.1, -0.03 -- studs you lean into their hip, and reach above it
 -- Pushes slowly turn them. Turning yourself a little the other way turns them back.
@@ -418,7 +420,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local turn = math.clamp(turned * R15_TURN_BACK, -R15_MOST_TURN, R15_MOST_TURN)
 		leanOffset = CFrame.Angles(0, turn, 0) * leanAgainst(direction)
 		leanPush = direction * pushSpeed - Vector3.new(0, 10, 0)
-		pushedAt = now
+		pushedAt = now + R15_BACK_OFF
 	end
 
 	local function stepTowards(wanted, height, speed, now, dt)
@@ -430,11 +432,13 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		aim = position + ahead
 		local since = pushedAt and now - pushedAt or math.huge
 		if since > R15_PUSH_TIME + R15_STEP_PAUSE and calmSince and now - calmSince > R15_CALM and speed.Y > -5
-			and height > goal - R15_TOO_LOW and ahead:Dot(way) > R15_SHORTEST_STEP then
+			and theirRoot.CFrame.UpVector.Y > R15_UPRIGHT and height > goal - R15_TOO_LOW and ahead:Dot(way) > R15_SHORTEST_STEP then
 			startPush(now, ahead)
-			since = 0
+			since = now - pushedAt
 		end
-		if since < R15_PUSH_TIME then
+		if since < 0 then
+			letDrop()
+		elseif since < R15_PUSH_TIME then
 			offset, push, lifting, calmSince = leanOffset, leanPush, R15_PUSH_LIFT, nil
 		else
 			hover(height, speed)
