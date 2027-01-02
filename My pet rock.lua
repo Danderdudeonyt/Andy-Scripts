@@ -80,20 +80,22 @@ local SPIN_FLUNG_DISTANCE = 60 -- studs away from where they stood, same
 local SPIN_CONFIRM = 0.25 -- seconds they have to keep that speed; a single spike is not a fling
 local SPIN_RETURN = 0.3 -- seconds you are held still back at your old spot
 local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand on you lying flat
-local LIFT_DELAY = 0.5 -- seconds between you moving and seeing them move with you, until a lift has measured it
-local WALKING_SPEED = 6 -- studs per second; slower than this is measuring error, not walking
-local LIFT_SETTLE = 0.7 -- seconds under their feet before anything moves
-local SLIPPED_OFF = 4 -- studs below where they should be
+-- How a player moves while you are locked under their feet, measured in this game.
+local LIFT_DELAY = 0.5 -- seconds between you pushing and seeing them move
+local PUSH_PER_STUD = 2300 -- studs per second squared for every stud you overlap their feet
+local DROP_TIME = 0.05 -- seconds of a small gap under their feet
+local DROP_SPEED = 20 -- studs per second they lose in that time
+local MOST_SIDE_PUSH = 300 -- studs per second squared
+local SIDE_SPEED = 1 / 60 -- sideways speed to send for every stud per second squared of push
 local ELEVATOR_SPEED = 30 -- studs per second
-local LAUNCH_TIME = 0.5 -- seconds
+local LAUNCH_PUSH = 800 -- studs per second squared
+local LAUNCH_TIMEOUT = 5 -- seconds
 local LAUNCHED_HEIGHT = 15 -- studs
-local LAUNCH_TRIES = 8 -- someone who runs and turns is easy to miss
 local JUMP_SPEED = 15 -- studs per second up at which they count as jumping
-local CONTROL_SPEED = 24
-local CONTROL_ACCELERATION = 40
-local CONTROL_CLEARANCE = 6 -- studs off the ground before you can steer
-local LID_OFFSET = 6.3 -- from standing on you to lying just above their head
-local LID_RISE = 4 -- studs per second
+local CONTROL_SPEED = 30
+local CONTROL_CLEARANCE = 8 -- studs off the ground to start from
+local AIR_FLOOR = -3.8 -- studs; close enough to jump from, too far to stand on
+local LID_OFFSET = 2.2 -- studs; overlaps their head, which pushes them back down
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
 
 local environment = type(getgenv) == "function" and getgenv() or _G
@@ -1316,167 +1318,167 @@ local function steeringVelocity()
 	return direction * CONTROL_SPEED
 end
 
--- Each mode returns the velocity the platform should have now, or nil and a message when it is done.
--- ride: height and startHeight of the platform, readyFor (seconds since it last got under them),
--- theirHeight (platform height at which they just stand on it), theirSpeed (up or down).
+-- While PhysicsRepRootPart is set, the position you send out counts as an offset from that part, so for
+-- everyone else you stay exactly at that spot of the player, however fast they move and whatever the ping.
+local function lockTo(myRoot, theirRoot)
+	sethiddenproperty(myRoot, "PhysicsRepRootPart", theirRoot)
+end
+
 local LIFT_MODES = {
 	elevator = function(ride)
-		local left = ride.startHeight + LiftHeight:Get() - ride.height
-		if left < 0.2 then return Vector3.zero, "holding" end
-		return Vector3.new(0, math.min(ELEVATOR_SPEED, left * 5), 0), "lifting"
+		local height = ride.startHeight + LiftHeight:Get()
+		ride:fly(height, Vector3.zero)
+		return math.abs(height - ride.theirHeight) < 6 and "holding" or "lifting"
+	end,
+	control = function(ride, dt)
+		local steer = steeringVelocity()
+		ride.height = math.max((ride.height or ride.startHeight + CONTROL_CLEARANCE) + steer.Y * dt, ride.theirHeight - 60)
+		ride:fly(ride.height, flat(steer))
+		return "WASD, Space and Ctrl move"
 	end,
 	launch = function(ride)
-		if ride.readyFor < LAUNCH_TIME then return Vector3.new(0, LaunchPower:Get(), 0), "launching" end
-		if ride.theirHeight - ride.startHeight > LAUNCHED_HEIGHT then return nil, "launched" end
-		if ride.readyFor > LAUNCH_TIME + 2 * LIFT_DELAY then
-			ride.tries = (ride.tries or 1) + 1
-			if ride.tries > LAUNCH_TRIES then return nil, "could not launch" end
-			ride.restart = true
-		end
-		return Vector3.zero, "launching"
-	end,
-	control = function(ride)
-		-- On the ground they would stand on the floor as much as on you.
-		-- Steering waits until you see them up there, because that is when the delay is known.
-		if not ride.cleared then
-			if ride.height < ride.startHeight + CONTROL_CLEARANCE then
-				return Vector3.new(0, ELEVATOR_SPEED, 0), "picking up"
-			end
-			if ride.theirHeight < ride.height - 1 then return Vector3.zero, "picking up" end
-			ride.cleared = true
-		end
-		return steeringVelocity(), "WASD, Space and Ctrl move"
+		if ride.theirHeight - ride.startHeight > LAUNCHED_HEIGHT and ride.theirSpeed.Y > 0 then return nil, "launched" end
+		if ride.now - ride.startedAt > LAUNCH_TIMEOUT then return nil, "could not launch" end
+		ride:launch()
+		return "launching"
 	end,
 	superJump = function(ride)
-		if ride.jumpedAt and ride.now - ride.jumpedAt < LAUNCH_TIME then
-			return Vector3.new(0, LaunchPower:Get(), 0), "super jump for"
+		if ride.jumpedAt and not ride.thrown then
+			ride.thrown = ride:launch()
+			return "super jump for"
 		end
-		if not ride.jumpedAt and ride.theirSpeed > JUMP_SPEED then
+		ride:away()
+		if not ride.jumpedAt and ride.theirSpeed.Y > JUMP_SPEED then
 			ride.jumpedAt = ride.now
-			ride.height = ride.theirHeight
-			return Vector3.new(0, LaunchPower:Get(), 0), "super jump for"
+		elseif ride.jumpedAt and ride.now - ride.jumpedAt > 2 and math.abs(ride.theirSpeed.Y) < 2 then
+			ride.jumpedAt, ride.thrown = nil, nil
 		end
-		if math.abs(ride.theirSpeed) < 2 and (not ride.jumpedAt or ride.now - ride.jumpedAt > LAUNCH_TIME + 2 * LIFT_DELAY) then
-			ride.jumpedAt = nil
-		end
-		-- Out of reach until they have landed, or they would land on you in the air.
-		ride.height = ride.theirHeight - (ride.jumpedAt and 20 or 0.2)
-		return Vector3.zero, "super jump for"
+		return "super jump for"
 	end,
-	noJump = function(ride, dt)
-		-- A lid just above their head. It rises slowly, so a jump cannot push it up.
-		local lid = ride.theirHeight + LID_OFFSET
-		ride.lid = math.min(lid, (ride.lid or lid) + LID_RISE * dt)
-		ride.height = ride.lid
-		return Vector3.zero, "no jumping for"
+	infiniteJump = function(ride)
+		ride:at(AIR_FLOOR)
+		return "can jump in the air:"
+	end,
+	noJump = function(ride)
+		ride:at(LID_OFFSET)
+		return "no jumping for"
 	end,
 }
-local FREE_MODES = { superJump = true, noJump = true } -- they are not meant to stand on you all the time
 
-local liftDelay = LIFT_DELAY
-
--- Your character lies flat under their feet, and their own game carries them along like on a moving floor.
--- You see them, and they see you, late: where they will be is worked out from how you moved since.
 local function carryPlayer(player, myRoot, mode, stillWanted)
 	local theirRoot = rootOf(player)
-	local ride = { startHeight = theirRoot.Position.Y - STANDING_ON_YOU, under = os.clock() }
-	ride.height = ride.startHeight
-	local velocity, moved, walk = Vector3.zero, Vector3.zero, Vector3.zero
-	local trail = {}
-	local place = CFrame.new(theirRoot.Position)
-	local finished, lastText, fallingSince, failure
+	local ride = { startHeight = theirRoot.Position.Y, startedAt = os.clock() }
+	local offset, push, spin = CFrame.new(0, -20, 0), Vector3.zero, 0
+	local sent = {} -- what you did to them that you cannot see yet
+	local dropDebt, dropLeft = 0, 0
+	local drift = Vector3.zero
+	local finished, lastText, failure
 
-	-- Going up at a steady speed, the delay is how long ago the platform was at the height they are at now.
-	local function measureDelay(now)
-		for index = #trail, 1, -1 do
-			local entry = trail[index]
-			if entry.height <= ride.theirHeight then
-				if entry.velocity.Y > 10 then
-					liftDelay += (math.clamp(now - entry.at, 0.1, 0.9) - liftDelay) * 0.3
-				end
-				return
-			end
+	local function place(height)
+		offset = CFrame.new(0, height, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+	end
+
+	local function remember(acceleration, dt)
+		table.insert(sent, { at = ride.now, acceleration = acceleration, dt = dt })
+	end
+
+	function ride:at(height)
+		place(height)
+		push, spin = Vector3.zero, 0
+	end
+
+	function ride:away() self:at(-20) end
+
+	-- Up is gradual: the further you overlap their feet, the harder they are pushed. Down is not: any gap
+	-- and they fall. So they are lowered with short, counted drops.
+	function ride:pushVertically(acceleration)
+		local dt = self.dt
+		if acceleration >= 0 then
+			dropDebt = math.max(0, dropDebt - acceleration * dt)
+			dropLeft = 0
+			place(acceleration / PUSH_PER_STUD - STANDING_ON_YOU)
+			return acceleration
 		end
+		dropDebt -= acceleration * dt
+		if dropLeft <= 0 and dropDebt >= DROP_SPEED then
+			dropDebt -= DROP_SPEED
+			dropLeft = DROP_TIME
+		end
+		local dropping = dropLeft > 0
+		dropLeft -= dt
+		place(dropping and -STANDING_ON_YOU - 0.1 or -STANDING_ON_YOU)
+		return dropping and -DROP_SPEED / DROP_TIME or 0
+	end
+
+	function ride:fly(height, wanted)
+		local climb = math.clamp((height - self.nextPosition.Y) * 1.2, -25, ELEVATOR_SPEED)
+		local up = self:pushVertically(math.clamp((climb - self.nextSpeed.Y) * 2.5, -100, 120))
+
+		-- A locked floor does not slow them down, so this has to. Drift is what they add by walking.
+		local off = wanted - flat(self.nextSpeed)
+		drift += off * self.dt * 1.5
+		if drift.Magnitude > MOST_SIDE_PUSH then drift = drift.Unit * MOST_SIDE_PUSH end
+		if off.Magnitude < 3 then drift *= 1 - math.min(1, self.dt * 2) end
+		local side = off * 2 + drift
+		if side.Magnitude > MOST_SIDE_PUSH then side = side.Unit * MOST_SIDE_PUSH end
+		push = theirRoot.CFrame.Rotation:VectorToObjectSpace(side * SIDE_SPEED)
+		spin = math.clamp(-theirRoot.AssemblyAngularVelocity.Y * 0.02, -1, 1)
+		-- The drift part only cancels their walking, so it is not expected to change their speed.
+		remember(side - drift + Vector3.new(0, up, 0), self.dt)
+	end
+
+	-- Returns true once they have been pushed to full speed.
+	function ride:launch()
+		local missing = LaunchPower:Get() - self.nextSpeed.Y
+		local up = missing > 5 and math.min(LAUNCH_PUSH, missing / self.dt) or 0
+		place(up / PUSH_PER_STUD - STANDING_ON_YOU)
+		push, spin = Vector3.zero, 0
+		remember(Vector3.new(0, up, 0), self.dt)
+		return up == 0
 	end
 
 	local function hold()
-		if not myRoot.Parent then return end
-		myRoot.CFrame = place
-		myRoot.AssemblyLinearVelocity = velocity
-		myRoot.AssemblyAngularVelocity = Vector3.zero
+		if not myRoot.Parent or not theirRoot.Parent then return end
+		myRoot.CFrame = offset
+		myRoot.AssemblyLinearVelocity = push
+		myRoot.AssemblyAngularVelocity = Vector3.new(0, spin, 0)
+		lockTo(myRoot, theirRoot)
 	end
 
 	local function step(dt)
 		if finished or not theirRoot.Parent then return end
 		local now = os.clock()
-		moved += flat(velocity) * dt
-		ride.height += velocity.Y * dt
-		table.insert(trail, { at = now, moved = moved, velocity = velocity, height = ride.height })
-		while trail[2] and trail[2].at <= now - 1 do table.remove(trail, 1) end
-
-		ride.now = now
-		ride.readyFor = now - ride.under - LIFT_SETTLE
-		ride.theirHeight = theirRoot.Position.Y - STANDING_ON_YOU
-		ride.theirSpeed = theirRoot.AssemblyLinearVelocity.Y
-		if ride.theirSpeed > 10 and not FREE_MODES[mode] then measureDelay(now) end
-		local seen = trail[1] -- what you did when they were where you see them now
-		for index = #trail, 1, -1 do
-			if trail[index].at <= now - liftDelay then
-				seen = trail[index]
-				break
-			end
+		while sent[1] and sent[1].at < now - LIFT_DELAY do table.remove(sent, 1) end
+		ride.now, ride.dt = now, math.max(dt, 1e-3)
+		ride.theirHeight = theirRoot.Position.Y
+		ride.theirSpeed = theirRoot.AssemblyLinearVelocity
+		-- Where they will be once everything you did has reached your screen.
+		local position, speed = theirRoot.Position, ride.theirSpeed
+		for _, done in sent do
+			position += speed * done.dt
+			speed += done.acceleration * done.dt
 		end
+		ride.nextPosition, ride.nextSpeed = position, speed
 
-		local wanted, text = Vector3.zero, "getting under"
-		if ride.readyFor > 0 then wanted, text = LIFT_MODES[mode](ride, dt) end
-		if not wanted then
-			finished = text
-			return
-		end
-		if text ~= lastText then
+		local text, last = LIFT_MODES[mode](ride, dt)
+		if not text then
+			finished = last
+		elseif text ~= lastText then
 			lastText = text
 			setLiftStatus(text .. " " .. player.Name)
 		end
-
-		local change = flat(wanted - velocity)
-		local most = CONTROL_ACCELERATION * dt
-		if change.Magnitude > most then change = change.Unit * most end
-		velocity = flat(velocity) + change + Vector3.new(0, wanted.Y, 0)
-
-		if not FREE_MODES[mode] and mode ~= "launch" then
-			if ride.theirHeight < seen.height - SLIPPED_OFF then
-				fallingSince = fallingSince or now
-				-- Wait until they have landed, then get under them again.
-				ride.restart = now - fallingSince > liftDelay and math.abs(ride.theirSpeed) < 2
-			else
-				fallingSince = nil
-			end
-		end
-		if ride.restart then
-			fallingSince, ride.restart, ride.cleared = nil, nil, nil
-			ride.under = now
-			ride.height = ride.theirHeight
-			ride.startHeight = ride.theirHeight
-			velocity = Vector3.zero
-			trail = { { at = now, moved = moved, velocity = velocity, height = ride.height } }
-			seen = trail[1]
-		end
-
-		local theirWalk = flat(theirRoot.AssemblyLinearVelocity - seen.velocity)
-		if theirWalk.Magnitude < WALKING_SPEED then theirWalk = Vector3.zero end
-		walk += (theirWalk - walk) * math.min(1, 6 * dt)
-		local spot = flat(theirRoot.Position) + (moved - seen.moved) + walk * liftDelay
-		place = CFrame.new(spot.X, ride.height, spot.Z) * CFrame.Angles(-math.pi / 2, 0, 0)
 	end
 
 	local beforePhysics = RunService.Stepped:Connect(hold)
 	local afterPhysics = RunService.Heartbeat:Connect(function(dt)
-		local ok, err = pcall(step, dt)
+		local ok, err = pcall(function()
+			step(dt)
+			hold()
+		end)
 		if not ok then
-			failure = err
-			finished = "error, see console"
+			failure = failure or err
+			finished = "error"
 		end
-		hold()
 	end)
 	while stillWanted() and not finished and rootOf(LocalPlayer) == myRoot do
 		if rootOf(player) ~= theirRoot then
@@ -1489,7 +1491,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	beforePhysics:Disconnect()
 	afterPhysics:Disconnect()
 	if failure then error(failure, 0) end
-	return finished and finished .. " " .. player.Name or "let go of " .. player.Name
+	return (finished or "let go of") .. " " .. player.Name
 end
 
 local latestLift
@@ -1500,6 +1502,10 @@ local function liftPlayer(player, mode)
 	local function stillWanted() return running() and liftRun == run end
 	if not player then
 		setLiftStatus("pick a player first")
+		return
+	end
+	if type(sethiddenproperty) ~= "function" then
+		setLiftStatus("your executor cannot do this")
 		return
 	end
 	if not waitUntil(5, function() return not busy or not stillWanted() end) then
@@ -1534,7 +1540,10 @@ local function liftPlayer(player, mode)
 		myHumanoid.PlatformStand = false
 		camera.CameraSubject = myHumanoid
 	end
-	local homeOk, homeError = pcall(returnHome, myRoot, home)
+	local homeOk, homeError = pcall(function()
+		if myRoot and myRoot.Parent then lockTo(myRoot, nil) end
+		returnHome(myRoot, home)
+	end)
 	if myHumanoid then myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end
 	busy = false
 	if not ok or not homeOk then
@@ -1550,6 +1559,7 @@ for _, button in {
 	{ "Launch up", "launch" },
 	{ "Control player", "control" },
 	{ "Super jump", "superJump" },
+	{ "Infinite jump", "infiniteJump" },
 	{ "No jump", "noJump" },
 } do
 	LiftSection:CreateButton({ Name = button[1], Callback = function() liftPlayer(LiftTarget:Get(), button[2]) end })
@@ -1565,10 +1575,10 @@ LiftHeight = LiftSection:CreateSlider({
 })
 LaunchPower = LiftSection:CreateSlider({
 	Name = "Launch power",
-	Min = 60, Max = 300, Default = 120, Step = 10, Suffix = " studs/s",
+	Min = 60, Max = 1000, Default = 150, Step = 10, Suffix = " studs/s",
 	Flag = "LaunchPower",
 })
-LiftStatus = LiftSection:CreateLabel("Player lift: carries them on your character")
+LiftStatus = LiftSection:CreateLabel("Player lift: locks your character to them")
 
 local AdminTab = Window:CreateTab({ Name = "Protection", Icon = "shield" })
 local AdminSection = AdminTab:CreateSection("Admin alert")
