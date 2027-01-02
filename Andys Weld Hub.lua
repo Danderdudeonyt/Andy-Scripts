@@ -81,17 +81,17 @@ local R15_RISE = 27.2 -- studs per second up for every stud you are closer than 
 local R15_REST = 0.01 -- studs closer than your body's thickness, so they never lose their floor
 -- To move them you lean from under their feet up against their hip and push. That also lifts them, so every push is
 -- followed by a short drop. Pushing and dropping take turns while you steer.
-local R15_PUSH_TIME, R15_DROP_TIME = 0.2, 0.3 -- seconds
+local R15_PUSH_TIME, R15_DROP_TIME = 0.2, 0.4 -- seconds
 -- Studs per second they gain in a push for every stud per second of yours, against their sides and front or back.
 local R15_SIDE_GAIN, R15_FRONT_GAIN = 13, 7
 local R15_MOST_PUSH = 8 -- studs per second
 local R15_PRESS, R15_REACH = 0.1, -0.03 -- studs you lean into their hip, and reach above it
 -- Pushes slowly turn them. Turning yourself a little the other way turns them back.
 local R15_TURN_BACK, R15_MOST_TURN = 0.4, math.rad(8) -- radians per radian they are off, radians
-local R15_AIM = 2 -- pushes aim at this many times the wanted speed, because every drop stops them
-local R15_TOO_FAST = 3.5 -- times the wanted speed before you stop them dead
-local R15_DROP_PER_STUD = 0.02 -- seconds more drop for every stud they are too high
-local R15_LEAST_DROP, R15_MOST_DROP = 0.08, 0.45 -- seconds
+local R15_AIM = 3 -- pushes aim at this many times the wanted speed, because every drop stops them
+local R15_TOO_FAST = 5 -- times the wanted speed before you stop them dead
+local R15_DROP_PER_STUD = 0.03 -- seconds more drop for every stud they are too high
+local R15_LEAST_DROP, R15_MOST_DROP = 0.1, 0.65 -- seconds
 -- They only ever rise on you, so going down is letting them drop and catching them again.
 local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you let them drop
 local R15_SINK_DROP, R15_SINK_CATCH = 0.15, 0.12 -- seconds
