@@ -97,8 +97,9 @@ local FLOOR_GRIP = 90 -- studs per second squared for every stud per second the 
 local SIDE_CAUTION = 0.6 -- how much of a wrong sideways speed one kick corrects
 local MOST_SIDE_KICK = 35 -- studs per second
 local HEIGHT_TRIM = 0.3 -- how fast a steady error in height is corrected
-local LEARN_SPEED = 3 -- how fast a lift learns that its kicks are stronger or weaker than expected
-local LEARN_PUSH = 4
+local TRUST_SPEED = 4 -- how fast the calculated player is corrected by the one you see, per second
+local TRUST_HEIGHT = 4
+local LEARN_PUSH = 1.5 -- how fast a lift learns that its kicks are stronger or weaker than expected
 local MOST_LEARNED = 150 -- studs per second squared
 local AIR_BRAKE = 115 -- studs per second squared towards their walking speed while nothing is under them
 local TURN_TIME = 0.4 -- seconds to believe they walk in another direction than they face
@@ -1364,9 +1365,9 @@ local LIFT_MODES = {
 			return "super jump for"
 		end
 		ride:beside(SWEEPS.hard)
-		ride:coast()
 		if not ride.jumpedAt and ride.theirSpeed.Y > JUMP_SPEED then
 			ride.jumpedAt = ride.now
+			ride:startOver()
 		elseif ride.jumpedAt and ride.now - ride.jumpedAt > 2 and math.abs(ride.theirSpeed.Y) < 2 then
 			ride.jumpedAt, ride.thrown = nil, nil
 		end
@@ -1390,17 +1391,15 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	local ride = { startHeight = theirRoot.Position.Y, startedAt = os.clock() }
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local side = 1
-	local sent = {} -- what you did to them that you cannot see yet
+	-- Where they are right now, which you only see liftDelay later. It is calculated from your kicks and
+	-- slowly corrected by what you see; history is what it was, to compare like with like.
+	local height, speed, history = theirRoot.Position.Y, Vector3.zero, {}
+	local learned = 0
 	local backwards = Vector3.new(0, 0, 1)
-	local seenSpeed, learned = 0, 0
 	local finished, lastText, failure
 
 	local function place(height, sideways)
 		offset = CFrame.new(sideways or 0, height, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
-	end
-
-	local function remember(acceleration, dt)
-		table.insert(sent, { at = ride.now, acceleration = acceleration, dt = dt })
 	end
 
 	function ride:at(height)
@@ -1410,7 +1409,6 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 	function ride:away()
 		self:at(-20)
-		remember(Vector3.new(0, -workspace.Gravity, 0), self.dt)
 	end
 
 	-- Beside them, touching nothing. Changing sides is what kicks.
@@ -1428,14 +1426,6 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		self.gained = Vector3.new(0, sweep.speed, 0) + self:pushSideways(wanted)
 	end
 
-	function ride:coast()
-		local gained = self.gained or Vector3.zero
-		self.gained = nil
-		remember(gained * (1 / self.dt) - Vector3.new(0, workspace.Gravity, 0), self.dt)
-	end
-
-	-- Their feet push off against you, and since you move along with them, every step would make them
-	-- faster without end. So under someone who walks you move backwards at their walking speed.
 	-- Without somewhere to steer them to there is no correction: it would arrive late, often after they
 	-- have already turned, and the air slows them down anyway.
 	function ride:pushSideways(wanted)
@@ -1466,14 +1456,13 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		if math.abs(missing) < 20 then
 			self.raise = math.clamp((self.raise or 0) + missing * HEIGHT_TRIM * self.dt, -15, 15)
 		end
-		local climb = math.clamp((height + (self.raise or 0) - self.nextPosition.Y) * 1.2, -25, ELEVATOR_SPEED)
+		local climb = math.clamp((height + (self.raise or 0) - self.nextHeight) * 1.2, -25, ELEVATOR_SPEED)
 		local onGround = climb > 0 and self.theirHeight < self.startHeight + 3 and self.theirSpeed.Y < 10
 		if self:canKick() and (onGround or self.nextSpeed.Y < climb - usual.speed / 2) then
 			if not self.kickedAt and math.abs(self.theirSpeed.Y) < 2 then self.firstKick = self.now end
 			local sinking = climb - self.nextSpeed.Y > SWEEPS.hard.speed * 1.5
 			self:kick(sinking and SWEEPS.hard or usual, wanted)
 		end
-		self:coast()
 	end
 
 	-- A floor below them that comes and goes, so they can jump from it but not run off on it.
@@ -1493,7 +1482,6 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			if LaunchPower:Get() - self.nextSpeed.Y < SWEEPS.hard.speed / 2 then return true end
 			self:kick(SWEEPS.hard)
 		end
-		self:coast()
 		return false
 	end
 
@@ -1503,6 +1491,43 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		myRoot.AssemblyLinearVelocity = push
 		myRoot.AssemblyAngularVelocity = Vector3.zero
 		lockTo(myRoot, theirRoot)
+	end
+
+	local function predict(dt)
+		local gained = (ride.gained or Vector3.zero) + Vector3.new(0, (learned - workspace.Gravity) * dt, 0)
+		ride.gained = nil
+		speed += gained
+		local change = ride.walk - flat(speed)
+		if change.Magnitude > AIR_BRAKE * dt then change = change.Unit * (AIR_BRAKE * dt) end
+		speed += change
+		height += speed.Y * dt
+		if height < ride.startHeight then
+			height = ride.startHeight
+			if speed.Y < 0 then speed = flat(speed) end
+		end
+		table.insert(history, { at = ride.now, height = height, speed = speed })
+		while history[2] and history[2].at <= ride.now - liftDelay do table.remove(history, 1) end
+		local past = history[1]
+		if past.at > ride.now - liftDelay then return end
+		local wrong = ride.theirSpeed - past.speed
+		local speedFix = wrong * math.min(1, TRUST_SPEED * dt)
+		local heightFix = (ride.theirHeight - past.height) * math.min(1, TRUST_HEIGHT * dt)
+		speed += speedFix
+		height += heightFix
+		for _, entry in history do
+			entry.speed += speedFix
+			entry.height += heightFix
+		end
+		if ride.theirHeight > ride.startHeight + 1 then
+			learned = math.clamp(learned + wrong.Y * LEARN_PUSH * dt, -MOST_LEARNED, MOST_LEARNED)
+		end
+	end
+
+	-- For when they did something themselves, such as a jump.
+	function ride:startOver()
+		speed = self.theirSpeed - Vector3.new(0, workspace.Gravity * liftDelay, 0)
+		height = self.theirHeight + (self.theirSpeed.Y + speed.Y) / 2 * liftDelay
+		history = {}
 	end
 
 	local function step(dt)
@@ -1523,28 +1548,8 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			backwards += (flat(seen) - backwards) * math.min(1, dt / TURN_TIME)
 			ride.treadmill = backwards * pace
 		end
-		while sent[1] and sent[1].at < now - liftDelay do
-			seenSpeed += (sent[1].acceleration.Y + learned) * sent[1].dt
-			table.remove(sent, 1)
-		end
-		if ride.theirHeight > ride.startHeight + 1 then
-			local wrong = ride.theirSpeed.Y - seenSpeed
-			seenSpeed += wrong * math.min(1, LEARN_SPEED * dt)
-			learned = math.clamp(learned + wrong * LEARN_PUSH * dt, -MOST_LEARNED, MOST_LEARNED)
-		else
-			seenSpeed = ride.theirSpeed.Y
-		end
-		-- Where they will be once everything you did has reached your screen.
-		local position, speed = theirRoot.Position, ride.theirSpeed
-		for _, done in sent do
-			position += speed * done.dt
-			speed += (done.acceleration + Vector3.new(0, learned, 0)) * done.dt
-			if position.Y < ride.startHeight and speed.Y < 0 then speed = flat(speed) end
-			local change = ride.walk - flat(speed)
-			if change.Magnitude > AIR_BRAKE * done.dt then change = change.Unit * (AIR_BRAKE * done.dt) end
-			speed += change
-		end
-		ride.nextPosition, ride.nextSpeed = position, speed
+		predict(ride.dt)
+		ride.nextHeight, ride.nextSpeed = height, speed
 
 		local text, last = LIFT_MODES[mode](ride, dt)
 		if not text then
