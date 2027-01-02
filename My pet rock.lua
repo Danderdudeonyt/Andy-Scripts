@@ -90,7 +90,8 @@ local LOCK_TIME = 0.5 -- seconds until they see you under them, before anything 
 local SWEEPS = {
 	-- height below their middle, studs to either side, up speed it gives, seconds of contact,
 	-- seconds until the next one
-	hold = { height = -2.8, reach = 6, speed = 37, contact = 0.03, rest = 0.13 },
+	-- Any higher than this and a kick now and then throws them hundreds of studs up.
+	hold = { height = -3, reach = 6, speed = 39, contact = 0.03, rest = 0.13 },
 	steer = { height = -3.25, reach = 4, speed = 32, contact = 0.04, rest = 0.13 }, -- softer, so more of it goes sideways
 	launch = { height = -2.7, reach = 3, speed = 95, contact = 0.05, rest = 0.2 }, -- shorter is slower, which kicks harder
 	-- The ground swallows a quick sweep, so this one stops under them for a moment.
@@ -108,6 +109,7 @@ local AIR_BRAKE = 115 -- studs per second squared towards their walking speed wh
 local TURN_TIME = 0.4 -- seconds to believe they walk in another direction than they face
 local AIR_LOSS = 12 -- studs per second the air takes back between two kicks, averaged
 local AIR_FLOOR_TIME = 0.1 -- seconds the mid-air floor is there, and then gone again
+local THROWN_SPEED = 50 -- studs per second up above their height; kicks wait until it is over
 local SINK_SPEED = 60 -- studs per second
 local ELEVATOR_SPEED = 30 -- studs per second
 local LAUNCH_TIMEOUT = 5 -- seconds
@@ -1486,6 +1488,8 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		end
 		local climb = math.clamp((height + (self.raise or 0) - self.nextHeight) * 1.2, -SINK_SPEED, ELEVATOR_SPEED)
 		local onGround = climb > 0 and self:onGround()
+		-- Something threw them: more kicks would only add to it.
+		if self.theirHeight > height and self.theirSpeed.Y > THROWN_SPEED then return end
 		if self:canKick() and (onGround or self.nextSpeed.Y < climb - usual.speed / 2) then
 			local sinking = climb - self.nextSpeed.Y > usual.speed * 1.2
 			self:kick(self:liftOffOr((onGround or sinking) and SWEEPS.hold or usual), wanted)
