@@ -55,7 +55,8 @@ local FLING_ROUND = 4 -- rocks per round before returning home
 local FLING_REST = 0.6 -- seconds at home between rounds, which lets grabs and hops run
 local FLING_SPEED = 12000 -- studs per second other players see your character hit the rock with
 local FLING_RANGE = 3000 -- studs; rocks further away than this have already left the map
-local BRING_SPEED = 30 -- studs per second the rock pushes a player towards you
+local BRING_SPEED = 160 -- studs per second the rock pushes a player towards you
+local BRING_ARRIVAL_SPEED = 60 -- slowest it brakes to near you, so they don't slide past
 local BRING_DISTANCE = 12 -- studs from you at which a player counts as brought
 local BRING_TIMEOUT = 10 -- seconds per player, on top of twice the time the distance needs
 local BRING_DELAY = 0.5 -- seconds other players see the rock late
@@ -917,7 +918,8 @@ local function pushToMe(player, handle, stillWanted)
 		deadline = deadline or now + BRING_TIMEOUT + 2 * distance / BRING_SPEED
 		local away = offset.Unit
 		if not front or distance > front + BRING_SLIP or distance < front - BRING_SLIP then front = distance + 6 end
-		front = math.max(front - BRING_SPEED * (now - last), BRING_DISTANCE - 2)
+		local speed = math.clamp(front * 1.5, BRING_ARRIVAL_SPEED, BRING_SPEED)
+		front = math.max(front - speed * (now - last), BRING_DISTANCE - 2)
 		last = now
 
 		-- Aims at where they will be once they see the rock, or its round side rolls them off course.
@@ -928,7 +930,7 @@ local function pushToMe(player, handle, stillWanted)
 		local center = myRoot.Position + away * (front + radius)
 		rockGoal = {
 			cframe = CFrame.new(center.X, math.min(theirRoot.Position.Y, standing) - BRING_UNDERCUT, center.Z),
-			velocity = away * -BRING_SPEED,
+			velocity = away * -speed,
 		}
 		RunService.Heartbeat:Wait()
 	end
