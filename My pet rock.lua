@@ -31,6 +31,12 @@ local PROMPT_CONFIRM = 1 -- seconds an automatic grab waits for the steal prompt
 local PROMPT_HOLD = 60 -- seconds to wait for an answer to the steal prompt before moving on
 local GRAB_SOUND = "rbxasset://sounds/electronicpingshort.wav"
 local GRAB_SOUND_REPEATS = 3
+local FLING_VISIT = 0.5 -- seconds spent ramming one leashed rock
+local FLING_ROUND = 4 -- rocks per round before returning home
+local FLING_REST = 0.6 -- seconds at home between rounds, which lets grabs and hops run
+local FLING_SPEED = 12000 -- studs per second other players see your character hit the rock with
+local FLING_RANGE = 3000 -- studs; rocks further away than this have already left the map
+local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
 
 local environment = type(getgenv) == "function" and getgenv() or _G
 local runToken = {}
@@ -635,6 +641,128 @@ PullOutTime = FarmSection:CreateSlider({
 	Flag = "FarmPullOutTime",
 })
 FarmStatus = FarmSection:CreateLabel("Farm: off")
+
+local lastRammed = setmetatable({}, { __mode = "k" })
+
+-- Rocks in the hand have no collision, so only a rock on its rope can be hit.
+local function leashedRocks(origin)
+	local found = {}
+	for _, player in Players:GetPlayers() do
+		local handle = player ~= LocalPlayer and heldRockHandle(player)
+		if handle and handle.CanCollide and handle:FindFirstChildOfClass("RopeConstraint")
+			and (handle.Position - origin).Magnitude < FLING_RANGE then
+			table.insert(found, handle)
+		end
+	end
+	table.sort(found, function(a, b) return (lastRammed[a] or 0) < (lastRammed[b] or 0) end)
+	return found
+end
+
+-- The rock is simulated by its owner, so only a collision moves it for everyone. The high speed is set
+-- after physics and cleared before the next step: others receive it, but it never launches this character.
+local function ramRock(root, humanoid, handle, origin, active)
+	local direction = Vector3.new(math.random() * 2 - 1, 0.4 + math.random(), math.random() * 2 - 1).Unit
+	local reach = math.min(handle.Size.X, handle.Size.Y, handle.Size.Z) / 2
+	local deadline = os.clock() + FLING_VISIT
+	local topSpeed = 0
+	lastRammed[handle] = os.clock()
+
+	while active() and running() and os.clock() < deadline do
+		RunService.Heartbeat:Wait()
+		if not handle:IsDescendantOf(workspace) or not root.Parent or humanoid.Health <= 0 then break end
+		if not ((handle.Position - origin).Magnitude < FLING_RANGE) then break end
+		root.CFrame = CFrame.new(handle.Position - direction * reach)
+		root.AssemblyLinearVelocity = direction * FLING_SPEED
+		root.AssemblyAngularVelocity = Vector3.zero
+		RunService.RenderStepped:Wait()
+		root.AssemblyLinearVelocity = Vector3.zero
+		RunService.Stepped:Wait()
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		topSpeed = math.max(topSpeed, handle.AssemblyLinearVelocity.Magnitude)
+	end
+	return topSpeed >= FLUNG_SPEED
+end
+
+local function flingRound(active)
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not root or not humanoid or humanoid.Health <= 0 or not leaveSeat() then return 0, 0 end
+
+	local home = root.CFrame
+	local rocks = leashedRocks(home.Position)
+	if #rocks == 0 or busy then return #rocks, 0 end
+
+	busy = true
+	local camera = workspace.CurrentCamera
+	local viewpoint = Instance.new("Part")
+	viewpoint.Anchored = true
+	viewpoint.CanCollide = false
+	viewpoint.CanQuery = false
+	viewpoint.Transparency = 1
+	viewpoint.Size = Vector3.new(1, 1, 1)
+	viewpoint.CFrame = home + Vector3.new(0, 1.5, 0)
+	viewpoint.Parent = workspace
+	camera.CameraSubject = viewpoint
+
+	local flung = 0
+	local ok, err = pcall(function()
+		for index = 1, math.min(#rocks, FLING_ROUND) do
+			if not active() or not running() then break end
+			if ramRock(root, humanoid, rocks[index], home.Position, active) then flung += 1 end
+		end
+	end)
+
+	for _ = 1, 3 do
+		if root.Parent and humanoid.Health > 0 then
+			root.CFrame = home
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+		RunService.Heartbeat:Wait()
+	end
+	local currentCharacter = LocalPlayer.Character
+	camera.CameraSubject = currentCharacter and currentCharacter:FindFirstChildOfClass("Humanoid") or humanoid
+	viewpoint:Destroy()
+	busy = false
+	if not ok then error(err, 0) end
+	return #rocks, flung
+end
+
+local FunTab = Window:CreateTab({ Name = "Fun", Icon = "wind" })
+local FunSection = FunTab:CreateSection("Fling")
+local FlingStatus
+
+local function setFlingStatus(text)
+	if running() then FlingStatus:SetText("Fling: " .. text) end
+end
+
+FunSection:CreateToggle({
+	Name = "Fling rocks",
+	Description = "Launches every rock on a leash",
+	Callback = function(on, active)
+		if not on then
+			setFlingStatus("off")
+			return
+		end
+		local total = 0
+		while active() and running() do
+			local ok, rocks, flung = pcall(flingRound, active)
+			if not ok then
+				warn("[Rock Grabber] fling: " .. tostring(rocks))
+				setFlingStatus("error, see console")
+				return
+			end
+			if not active() then return end
+			total += flung
+			setFlingStatus(rocks == 0 and "no leashed rocks here"
+				or string.format("%d leashed rock(s), %d launches", rocks, total))
+			task.wait(FLING_REST)
+		end
+	end,
+})
+FlingStatus = FunSection:CreateLabel("Fling: off")
 
 local List = Tab:CreateSection("Players (oldest rock first)")
 
