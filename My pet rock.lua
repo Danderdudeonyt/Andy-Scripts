@@ -33,6 +33,10 @@ local PROMPT_CONFIRM = 1 -- seconds an automatic grab waits for the steal prompt
 local PROMPT_HOLD = 60 -- seconds to wait for an answer to the steal prompt before moving on
 local GRAB_SOUND = "rbxasset://sounds/electronicpingshort.wav"
 local GRAB_SOUND_REPEATS = 3
+local STEAL_BACK_PRODUCT = 2665695337 -- the game's own "STEAL BACK" offer, read from its button script
+local THEFT_CONFIRM = 3 -- seconds to see the theft on your own rock or in the game's offer
+local STEAL_BACK_ANSWER = 90 -- seconds to answer the steal back prompt
+local DISCONNECT_GRACE = 2 -- seconds a "STEAL ALL" disconnect waits to see whether your rock needs taking back
 local ADMIN_PASS_ID = 982401307 -- ADMIN PACK gamepass, read from the game's pass list (place version 778)
 local ADMIN_SPEED_BONUS = 10 -- the pack's "+10 SPEED" button
 local ADMIN_RECHECK = 300 -- seconds before a player is looked up again, in case they buy the pack mid-game
@@ -72,6 +76,7 @@ local autoDone = {}
 local rockLocked = false
 local farmTargets = {}
 local farmFinished = {} -- players the farm is done with on this server
+local takeback -- { thief, answer } while your stolen rock is being taken back
 local openPrompt -- { player, at } while a steal prompt from an automatic grab waits for an answer
 
 -- scriptnow sets SNStop when it connects, which can be after this script resumed from a hop. That is not a stop.
@@ -256,11 +261,12 @@ local function announceGrab(player, rockAge)
 end
 
 local purchaseConnection
-purchaseConnection = MarketplaceService.PromptProductPurchaseFinished:Connect(function(userId)
+purchaseConnection = MarketplaceService.PromptProductPurchaseFinished:Connect(function(userId, _, bought)
 	if not running() then
 		purchaseConnection:Disconnect()
 	elseif userId == LocalPlayer.UserId then
 		openPrompt = nil
+		if takeback then takeback.answer = bought and "bought" or "cancelled" end
 	end
 end)
 
@@ -377,7 +383,7 @@ local function stowMyRock()
 end
 
 local LockSection = Tab:CreateSection("My rock")
-LockSection:CreateToggle({
+local LockToggle = LockSection:CreateToggle({
 	Name = "Rock lock",
 	Description = "Keeps your rock put away",
 	Flag = "RockLock",
@@ -756,7 +762,7 @@ local function setFlingStatus(text)
 	if running() then FlingStatus:SetText("Fling: " .. text) end
 end
 
-FunSection:CreateToggle({
+local FlingToggle = FunSection:CreateToggle({
 	Name = "Fling rocks",
 	Description = "Launches every rock on a leash",
 	Callback = function(on, active)
@@ -782,8 +788,8 @@ FunSection:CreateToggle({
 })
 FlingStatus = FunSection:CreateLabel("Fling: off")
 
-local AdminTab = Window:CreateTab({ Name = "Admin alert", Icon = "shield" })
-local AdminSection = AdminTab:CreateSection("Players who can steal every rock")
+local AdminTab = Window:CreateTab({ Name = "Protection", Icon = "shield" })
+local AdminSection = AdminTab:CreateSection("Admin alert")
 local AdminToggle = AdminSection:CreateToggle({
 	Name = "Admin alert",
 	Description = "Warns when an ADMIN PACK owner is here",
@@ -796,6 +802,12 @@ local DisconnectToggle = AdminSection:CreateToggle({
 	Default = true,
 	Flag = "AdminDisconnect",
 })
+local TakebackToggle = AdminSection:CreateToggle({
+	Name = "Takeback",
+	Description = "Takes your rock back if it is stolen",
+	Flag = "Takeback",
+})
+local TakebackStatus = AdminSection:CreateLabel("Takeback: ready when on")
 local AdminStatus = AdminSection:CreateLabel("Admins: checking")
 local AdminList = AdminSection:CreateParagraph({ Title = "Details", Content = "Checking players" })
 local AdminLogSection = AdminTab:CreateSection("Admin log")
@@ -822,10 +834,19 @@ local function adminAlert(title, content)
 end
 
 local disconnected = false
-local function disconnect(reason)
+-- Leaving would give up a stolen rock, so a takeback finishes first.
+local function disconnect(reason, mayHaveStolenMine)
 	if disconnected or not DisconnectToggle:Get() then return end
 	disconnected = true
-	LocalPlayer:Kick("[Rock Grabber] " .. reason)
+	task.spawn(function()
+		if mayHaveStolenMine and TakebackToggle:Get() then task.wait(DISCONNECT_GRACE) end
+		while takeback and running() do task.wait(0.2) end
+		if running() and DisconnectToggle:Get() then
+			LocalPlayer:Kick("[Rock Grabber] " .. reason)
+		else
+			disconnected = false
+		end
+	end)
 end
 
 local adminLog = {} -- user id -> { name, level, signs, lastSeen }
@@ -870,7 +891,7 @@ local function recordSign(player, sign, level, title, content)
 
 	adminWarned[player] = entry.level
 	adminAlert(title, content)
-	if entry.level == "confirmed" then disconnect(content) end
+	if entry.level == "confirmed" then disconnect(content, sign == "used STEAL ALL") end
 end
 
 local function warnLoggedAdmins()
@@ -982,7 +1003,7 @@ local function serverWideAction(sign, title, content)
 	for _, player in Players:GetPlayers() do
 		if adminWarned[player] == "confirmed" then
 			adminAlert(title, content .. " Likely by " .. player.Name .. ".")
-			disconnect(content)
+			disconnect(content, sign == "used STEAL ALL")
 			return
 		end
 		if player ~= LocalPlayer and not (adminChecks[player] and adminChecks[player].result == "clear") then
@@ -995,7 +1016,7 @@ local function serverWideAction(sign, title, content)
 	else
 		adminAlert(title, content .. (#names > 0 and " Could be: " .. table.concat(names, ", ") or ""))
 	end
-	disconnect(content) -- whoever pressed it, an admin is here
+	disconnect(content, sign == "used STEAL ALL") -- whoever pressed it, an admin is here
 end
 
 local function dropOld(events, now, window)
@@ -1123,6 +1144,147 @@ local function onStealAnnounced(thiefName, victimName)
 	end
 end
 
+local function setTakebackStatus(text)
+	if running() then TakebackStatus:SetText("Takeback: " .. text) end
+end
+
+-- The server shows this offer to the victim for a short time after a theft.
+local function stealBackOffered()
+	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local panel = playerGui and playerGui:FindFirstChild("Steal_Back")
+	local show = panel and panel:FindFirstChild("Show")
+	return show ~= nil and show:IsA("BoolValue") and show.Value
+end
+
+local function setGrabSwitch(player, on)
+	autoEnabled[player] = on and true or nil
+	autoDone[player] = nil
+	local row = rows[player]
+	if row then row.toggle:Set(on, true) end
+end
+
+local function stopOtherModules()
+	FarmToggle:Set(false)
+	FlingToggle:Set(false)
+	for player in autoEnabled do setGrabSwitch(player, false) end
+	local lockWasOn = LockToggle:Get()
+	if lockWasOn then LockToggle:Set(false) end
+	return lockWasOn
+end
+
+local function takebackWanted()
+	return running() and TakebackToggle:Get()
+end
+
+local function waitForAnswer(state, seconds)
+	local deadline = os.clock() + seconds
+	while takebackWanted() and not state.answer and os.clock() < deadline do task.wait(0.1) end
+	return state.answer
+end
+
+-- Opens the game's offer. Returns nil when it is not available, so the thief has to be grabbed instead.
+local function takeBackInstantly(state)
+	if not waitUntil(THEFT_CONFIRM, stealBackOffered) then return nil end
+	local opened, err = pcall(function()
+		MarketplaceService:PromptProductPurchase(LocalPlayer, STEAL_BACK_PRODUCT)
+	end)
+	if not opened then
+		warn("[Rock Grabber] steal back prompt: " .. tostring(err))
+		return nil
+	end
+	setTakebackStatus("confirm the STEAL BACK prompt")
+	return waitForAnswer(state, STEAL_BACK_ANSWER) or "no answer"
+end
+
+local function takeBackFromThief(state)
+	local triedAt = os.clock()
+	while takebackWanted() do
+		local thief = state.thief
+		if not thief then return "could not tell who took it" end
+		if thief.Parent ~= Players then return thief.Name .. " left the server" end
+		if state.answer then return state.answer end
+
+		if openPrompt then
+			setTakebackStatus("confirm the steal prompt for " .. thief.Name)
+		else
+			if not autoEnabled[thief] then setGrabSwitch(thief, true) end
+			if autoDone[thief] and not busy and os.clock() - triedAt >= FARM_RETRY then
+				triedAt = os.clock()
+				autoDone[thief] = nil
+			end
+			setTakebackStatus(heldRockHandle(thief) and "grabbing from " .. thief.Name
+				or "waiting for " .. thief.Name .. " to pull the rock out")
+		end
+		task.wait(0.1)
+	end
+	return "stopped"
+end
+
+local function beginTakeback(thief)
+	if takeback then
+		takeback.thief = takeback.thief or thief
+		return
+	end
+	if not takebackWanted() or teleporting then return end
+	local state = { thief = thief }
+	takeback = state
+	local lockWasOn = stopOtherModules()
+
+	task.spawn(function()
+		local ok, result = pcall(function()
+			playPings(5, 1.4)
+			SN:Notify({
+				Title = "YOUR ROCK WAS STOLEN",
+				Content = (thief and "Taken by " .. thief.Name .. ". " or "") .. "Confirm the prompt to take it back.",
+				Duration = 15,
+			})
+			setTakebackStatus("your rock was stolen")
+			waitUntil(THEFT_CONFIRM, function() return not busy end)
+			openPrompt = nil
+			state.answer = nil
+			return takeBackInstantly(state) or takeBackFromThief(state)
+		end)
+		if not ok then
+			warn("[Rock Grabber] takeback: " .. tostring(result))
+			result = "error, see console"
+		end
+		if state.thief and autoEnabled[state.thief] then setGrabSwitch(state.thief, false) end
+		if lockWasOn and running() then LockToggle:Set(true) end
+		takeback = nil
+		setTakebackStatus(result == "bought" and "done, purchase confirmed" or result)
+	end)
+end
+
+local function onTheftAnnounced(thiefName, victimName)
+	if victimName ~= LocalPlayer.Name and victimName ~= LocalPlayer.DisplayName then return end
+	local people = playersCalled(tostring(thiefName))
+	local thief = #people == 1 and people[1] or nil
+	if thief == LocalPlayer then return end
+	-- Someone else can share your display name, so the theft must also show on your side.
+	task.spawn(function()
+		local mine = waitUntil(THEFT_CONFIRM, function()
+			return stealBackOffered() or (ageSeconds(LocalPlayer) or math.huge) < 10
+		end)
+		if mine then beginTakeback(thief) end
+	end)
+end
+
+local function watchStealBackOffer()
+	task.spawn(function()
+		local handled = false
+		while running() do
+			local offered = stealBackOffered()
+			if not offered then
+				handled = false
+			elseif not handled and takebackWanted() then
+				handled = true
+				beginTakeback(nil)
+			end
+			task.wait(0.2)
+		end
+	end)
+end
+
 local function saveAnnouncement(text)
 	local pattern = string.gsub(text, "%d+", "#")
 	local names = {}
@@ -1192,9 +1354,10 @@ local function listenToAnnouncements()
 		connection = remote.OnClientEvent:Connect(function(...)
 			if not running() then
 				connection:Disconnect()
-			elseif AdminToggle:Get() then
-				handler(...)
+				return
 			end
+			if handler == onStealAnnounced and TakebackToggle:Get() then onTheftAnnounced(...) end
+			if AdminToggle:Get() then handler(...) end
 		end)
 	end
 end
@@ -1269,6 +1432,7 @@ AdminLogSection:CreateButton({
 
 local function startAdminAlert()
 	listenToAnnouncements()
+	watchStealBackOffer()
 	if type(request) == "function" then
 		adminLoop(0.3, checkNextAdmin)
 	else
