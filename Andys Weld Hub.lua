@@ -35,9 +35,7 @@ local SWEEPS = {
 	liftOff = { height = -3.1, reach = 4, speed = 50, contact = 0.07, rest = 0.14, stop = 0.07 },
 }
 local WALK_MEMORY = 1.5 -- seconds someone has to stand still before you stay under their feet again
-local STEADY_SPEED = 40 -- studs per second sideways; faster than this they are braked first
-local BRAKE_TIME = 1 -- seconds at most
-local BRAKE_PUSH = 600 -- studs per second squared
+local STEADY_SPEED = 40 -- studs per second sideways; faster than this, kicks also brake them
 local SIDE_CAUTION = 0.6 -- how much of a wrong sideways speed one kick corrects
 local MOST_SIDE_KICK = 35 -- studs per second
 local HEIGHT_TRIM = 0.3 -- how fast a steady error in height is corrected
@@ -293,8 +291,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	-- You move with them, so every step they take on you would make you both faster without end. Sliding
 	-- backwards under their feet at their own walking speed cancels it, like a treadmill.
 	local function slideUnder(acceleration)
-		local most = ride.braking and BRAKE_PUSH or MOST_SIDE_PUSH
-		if acceleration.Magnitude > most then acceleration = acceleration.Unit * most end
+		if acceleration.Magnitude > MOST_SIDE_PUSH then acceleration = acceleration.Unit * MOST_SIDE_PUSH end
 		local steer = acceleration * (1 / FLOOR_GRIP)
 		push = ride.treadmill + theirRoot.CFrame.Rotation:VectorToObjectSpace(steer)
 		return steer - ride.walk
@@ -341,7 +338,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 		local climb = math.clamp((height - self.nextPosition.Y) * 1.2, -25, ELEVATOR_SPEED)
 		local up = pushVertically(math.clamp((climb - self.nextSpeed.Y) * 2.5, -100, 120))
-		remember(up, slideUnder(((wanted or Vector3.zero) - flat(self.nextSpeed)) * (self.braking and 5 or 2)))
+		remember(up, slideUnder(((wanted or Vector3.zero) - flat(self.nextSpeed)) * 2))
 	end
 
 	-- A floor below them that comes and goes, so they can jump from it but not run off on it.
@@ -406,6 +403,8 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	-- Carries them with short kicks. In between nothing is under them, and there the game itself keeps
 	-- them at walking speed, so a step you could not see in time does little.
 	local function kickAlong(self, height, wanted)
+		-- Starting to walk in your grip still throws them sideways for as long as you could not see it.
+		if not wanted and (flat(self.nextSpeed) - self.walk).Magnitude > STEADY_SPEED then wanted = self.walk end
 		local usual = wanted and SWEEPS.steer or SWEEPS.hold
 		self:beside(self.sweep or usual)
 		if self.now - self.startedAt < LOCK_TIME then return end
@@ -544,7 +543,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	end
 
 	local function startKicks()
-		ride.sweeping, ride.braking, ride.sweep = true, nil, nil
+		ride.sweeping, ride.sweep = true, nil
 		height, speed, history = ride.nextPosition.Y, ride.nextSpeed, {}
 		learned = 0
 	end
@@ -569,10 +568,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		if ride.sweeping then
 			if not walks and flat(ride.theirSpeed).Magnitude < STEADY_SPEED then startContact() end
 		elseif walks then
-			ride.braking = ride.braking or ride.now
-			if flat(ride.nextSpeed).Magnitude < STEADY_SPEED or ride.now - ride.braking > BRAKE_TIME then startKicks() end
-		else
-			ride.braking = nil
+			startKicks()
 		end
 	end
 
