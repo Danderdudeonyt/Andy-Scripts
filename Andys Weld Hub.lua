@@ -714,7 +714,31 @@ local function liftPlayer(player, mode)
 end
 
 local LiftTarget = LiftSection:CreateDropdown({ Name = "Player to lift", Players = true })
-for _, button in {
+local liftToggles = {}
+local activeLift -- the toggle that is on; only one player can be lifted at a time
+
+local function switchLift(toggle, mode, on)
+	if not on then
+		if activeLift and activeLift.toggle == toggle then
+			activeLift = nil
+			liftRun += 1
+		end
+		return
+	end
+	local lift = { toggle = toggle }
+	activeLift = lift
+	for _, other in liftToggles do
+		if other ~= toggle then other:Set(false, true) end
+	end
+	liftPlayer(LiftTarget:Get(), mode)
+	-- It ended by itself: launched, lost, seated or nobody picked.
+	if activeLift == lift then
+		activeLift = nil
+		if running() then toggle:Set(false, true) end
+	end
+end
+
+for _, entry in {
 	{ "Elevator", "elevator" },
 	{ "Launch up", "launch" },
 	{ "Control player", "control" },
@@ -722,12 +746,13 @@ for _, button in {
 	{ "Infinite jump", "infiniteJump" },
 	{ "No jump", "noJump" },
 } do
-	LiftSection:CreateButton({ Name = button[1], Callback = function() liftPlayer(LiftTarget:Get(), button[2]) end })
+	local toggle
+	toggle = LiftSection:CreateToggle({
+		Name = entry[1],
+		Callback = function(on) task.spawn(switchLift, toggle, entry[2], on) end,
+	})
+	table.insert(liftToggles, toggle)
 end
-LiftSection:CreateButton({
-	Name = "Let go",
-	Callback = function() liftRun += 1 end,
-})
 FitAvatar = LiftSection:CreateToggle({
 	Name = "Fit to avatar",
 	Description = "Measures R15, tall, short and wide bodies",
