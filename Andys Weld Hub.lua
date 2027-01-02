@@ -24,7 +24,7 @@ local R6_WIDTH = 2 -- studs across the torso
 local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand on you lying flat
 local PUSH_PER_STUD = 2300 -- studs per second squared for every stud you overlap their feet
 local PUSH_PER_SPEED = 85 -- studs per second squared for every stud per second you move up or down under their feet
-local SNUG = 0.02 -- studs you always overlap their feet; without it there are tiny gaps, and they bob up and down
+local SNUG = 0.005 -- studs you always overlap their feet. Less leaves tiny gaps, more shoves them up when your speed gets lost
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second you slide under their feet
 -- Someone who walks cannot be carried like that: each step pushes you both, and you see it half a second too
 -- late. They get kicks instead, which are you sweeping past under their feet from one side to the other.
