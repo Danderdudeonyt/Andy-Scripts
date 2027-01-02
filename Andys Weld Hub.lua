@@ -23,7 +23,8 @@ local R6_THICKNESS = 0.5 -- studs from your middle to your back
 local R6_WIDTH = 2 -- studs across the torso
 local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand on you lying flat
 local PUSH_PER_STUD = 2300 -- studs per second squared for every stud you overlap their feet
-local PULL_PER_SPEED = 85 -- studs per second squared down for every stud per second you move down under their feet
+local PUSH_PER_SPEED = 85 -- studs per second squared for every stud per second you move up or down under their feet
+local SNUG = 0.02 -- studs you always overlap their feet; without it there are tiny gaps, and they bob up and down
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second you slide under their feet
 -- Someone who walks cannot be carried like that: each step pushes you both, and you see it half a second too
 -- late. They get kicks instead, which are you sweeping past under their feet from one side to the other.
@@ -318,12 +319,11 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		return steer - ride.walk
 	end
 
-	-- Up: the further you overlap their feet, the harder they are pushed. Down: they follow the speed of what
-	-- they stand on. Never a gap, not even for a moment: how long it lasts for them differs every time.
-	-- Call it after slideUnder, which sets the rest of your speed.
+	-- They follow the speed of what they stand on, so your speed pushes them up and down evenly. It also takes
+	-- back what the overlap adds. Call it after slideUnder, which sets the rest of your speed.
 	local function pushVertically(acceleration)
-		place(math.max(acceleration, 0) / PUSH_PER_STUD - STANDING_ON_YOU)
-		push += Vector3.new(0, math.min(acceleration, 0) / PULL_PER_SPEED, 0)
+		place(SNUG - STANDING_ON_YOU)
+		push += Vector3.new(0, (acceleration - SNUG * PUSH_PER_STUD) / PUSH_PER_SPEED, 0)
 	end
 
 	-- Stays under their feet the whole time.
