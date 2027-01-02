@@ -82,13 +82,13 @@ local R15_REST = 0.01 -- studs closer than your body's thickness, so they never 
 -- To move them you lean from under their feet up against their hip and push. That also lifts them, so every push is
 -- followed by a short drop. Pushing and dropping take turns while you steer.
 local R15_PUSH_TIME, R15_DROP_TIME = 0.2, 0.25 -- seconds
-local R15_GAIN = 8 -- studs per second they gain in a push for every stud per second of yours
-local R15_MOST_PUSH = 6 -- studs per second
-local R15_PRESS = 0.05 -- studs you reach into their hip, so the push never misses
+local R15_GAIN = 16 -- studs per second they gain in a push for every stud per second of yours
+local R15_MOST_PUSH = 4 -- studs per second
+local R15_PRESS, R15_REACH = 0.1, 0.05 -- studs you lean into their hip and reach above it, so no push misses
 local R15_AIM = 1.3 -- pushes aim higher than the wanted speed, because they lose some between them
-local R15_RUNAWAY = 50 -- studs per second too fast before you stop them dead instead of pushing back
-local R15_DROP_PER_STUD = 0.015 -- seconds more drop for every stud they are too high
-local R15_LEAST_DROP, R15_MOST_DROP = 0.08, 0.4 -- seconds
+local R15_TOO_FAST = 1.8 -- times the wanted speed before you stop them dead
+local R15_DROP_PER_STUD = 0.02 -- seconds more drop for every stud they are too high
+local R15_LEAST_DROP, R15_MOST_DROP = 0.08, 0.45 -- seconds
 -- They only ever rise on you, so going down is letting them drop and catching them again.
 local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you let them drop
 local R15_SINK_DROP, R15_SINK_CATCH = 0.15, 0.12 -- seconds
@@ -343,23 +343,27 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local foot, hip = Vector3.new(0, low, 0), Vector3.new(0, high, 0) - direction * (halfBody - R15_PRESS)
 		local along = (hip - foot).Unit
 		local outward = (direction * along.Y - Vector3.yAxis * along:Dot(direction)).Unit
-		return CFrame.fromMatrix((foot + hip) / 2 - outward * myRoot.Size.X / 2, outward, along, outward:Cross(along))
+		return CFrame.fromMatrix(hip - along * (myRoot.Size.Y / 2 - R15_REACH) - outward * myRoot.Size.X / 2, outward, along, outward:Cross(along))
 	end
 
 	local function shove(wanted, height, now)
 		if not cycleStart or now - cycleStart >= R15_PUSH_TIME + dropTime then
 			cycleStart = now
 			dropTime = math.clamp(R15_DROP_TIME + (height - goal) * R15_DROP_PER_STUD, R15_LEAST_DROP, R15_MOST_DROP)
-			local missing = wanted * R15_AIM - flat(theirRoot.AssemblyLinearVelocity)
-			if missing.Magnitude > wanted.Magnitude * R15_AIM + R15_RUNAWAY then
+			local seen = flat(theirRoot.AssemblyLinearVelocity)
+			if seen.Magnitude > wanted.Magnitude * R15_TOO_FAST then
 				leanOffset, leanPush = CFrame.new(0, rest, 0) * CFrame.Angles(-math.pi / 2, 0, 0), Vector3.zero
 			else
 				-- You can only push squarely against one of their four sides, so take the one that helps most.
-				local left = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0):VectorToObjectSpace(missing)
+				local facing = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0)
+				local left = facing:VectorToObjectSpace(wanted * R15_AIM - seen)
+				-- Fast enough: lean the same way without pushing, so they glide on.
+				local gliding = left:Dot(facing:VectorToObjectSpace(wanted)) <= 0
+				if gliding then left = facing:VectorToObjectSpace(wanted) end
 				local sideways = math.abs(left.X) > math.abs(left.Z)
 				local direction = sideways and Vector3.new(left.X > 0 and 1 or -1, 0, 0)
 					or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
-				local speed = math.min(left:Dot(direction) / R15_GAIN, R15_MOST_PUSH)
+				local speed = gliding and 0 or math.min(left:Dot(direction) / R15_GAIN, R15_MOST_PUSH)
 				leanOffset, leanPush = leanAgainst(direction), direction * speed - Vector3.new(0, 10, 0)
 			end
 		end
