@@ -62,6 +62,8 @@ local BRING_TIMEOUT = 10 -- seconds per player, on top of twice the time the dis
 local BRING_DELAY = 0.5 -- seconds other players see the rock late
 local BRING_UNDERCUT = 6 -- studs the rock's middle stays below a player's, so it never presses them through the floor
 local BRING_PATIENCE = 1 -- seconds the rock may be ahead of a player before it goes behind them again
+local BRING_OVERLAP = 20 -- studs the rock may run into a player who is not moving
+local BRING_LEAD = 0.8 -- seconds the rock may be ahead of a player who is moving
 local BRING_SLIP = 15 -- studs they may lag beyond that
 local BRING_SETTLED = 25 -- studs per second; faster than this they are still sliding past you
 local BRING_RANGE = 2000 -- studs
@@ -935,12 +937,16 @@ local function pushToMe(player, handle, stillWanted)
 		local away = distance > 0.1 and offset.Unit or Vector3.xAxis
 		while trail[2] and now - trail[2].time >= BRING_PATIENCE do table.remove(trail, 1) end
 		local leftBehind = trail[1] and now - trail[1].time >= BRING_PATIENCE and distance > trail[1].front + BRING_SLIP
-		if not front or leftBehind or distance < front - BRING_SLIP then
+		-- Someone held up by a house would end up inside the rock and get squeezed through the floor.
+		local approach = math.clamp(-velocity:Dot(away), 0, BRING_SPEED)
+		local limit = distance - BRING_OVERLAP - approach * BRING_LEAD
+		local overrun = front and front < limit - BRING_OVERLAP
+		if not front or leftBehind or overrun or distance < front - BRING_SLIP then
 			front = distance + 6
 			table.clear(trail)
 		end
 		local speed = math.clamp(front * 1.5, BRING_ARRIVAL_SPEED, BRING_SPEED)
-		front = math.max(front - speed * (now - last), BRING_DISTANCE - 8)
+		front = math.max(front - speed * (now - last), math.min(front, limit), BRING_DISTANCE - 8)
 		table.insert(trail, { time = now, front = front })
 		last = now
 
