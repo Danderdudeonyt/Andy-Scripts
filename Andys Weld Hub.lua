@@ -721,12 +721,12 @@ local function flingAway(player, myRoot, stillWanted, setStatus)
 	return (result or fast and "flung" or "let go of") .. " " .. player.Name
 end
 
-local latestLift
+local latestRuns = {} -- per status label, so a run never overwrites what a newer one says there
 -- use = { move, setStatus }: move holds on to them until it is done and returns what happened.
 local function lockOnto(player, use)
 	liftRun += 1
 	local run = liftRun
-	latestLift = run
+	latestRuns[use.setStatus] = run
 	local function stillWanted() return running() and liftRun == run end
 	if not player then
 		use.setStatus("pick a player first")
@@ -775,7 +775,7 @@ local function lockOnto(player, use)
 		warn("[Andys Weld Hub]: " .. tostring(ok and homeError or err))
 		result = "error, see console"
 	end
-	if latestLift == run then use.setStatus(result) end
+	if latestRuns[use.setStatus] == run then use.setStatus(result) end
 end
 
 local LiftTarget = LiftSection:CreateDropdown({ Name = "Player to lift", Players = true })
