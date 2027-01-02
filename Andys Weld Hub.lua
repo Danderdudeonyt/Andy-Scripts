@@ -85,6 +85,8 @@ local R15_PUSH_TIME, R15_DROP_TIME = 0.2, 0.25 -- seconds
 local R15_GAIN = 13 -- studs per second they gain in a push for every stud per second of yours
 local R15_MOST_PUSH = 4 -- studs per second
 local R15_PRESS, R15_REACH = 0.1, -0.03 -- studs you lean into their hip, and reach above it
+-- Pushes slowly turn them. Turning yourself a little the other way turns them back.
+local R15_TURN_BACK, R15_MOST_TURN = 0.4, math.rad(8) -- radians per radian they are off, radians
 local R15_AIM = 1.3 -- pushes aim higher than the wanted speed, because they lose some between them
 local R15_TOO_FAST = 1.8 -- times the wanted speed before you stop them dead
 local R15_DROP_PER_STUD = 0.02 -- seconds more drop for every stud they are too high
@@ -324,6 +326,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local sinking = false
 	local cycleStart, dropTime, leanOffset, leanPush
+	local startYaw = yawOf(theirRoot.CFrame)
 	local lastText, failure, finished
 
 	local function letDrop()
@@ -356,7 +359,9 @@ local function carryR15(player, myRoot, mode, stillWanted)
 				leanOffset, leanPush = CFrame.new(0, rest, 0) * CFrame.Angles(-math.pi / 2, 0, 0), Vector3.zero
 			else
 				-- You can only push squarely against one of their four sides, so take the one that helps most.
-				local facing = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0)
+				local yaw = yawOf(theirRoot.CFrame)
+				local turned = (startYaw - yaw + math.pi) % (2 * math.pi) - math.pi
+				local facing = CFrame.Angles(0, yaw, 0)
 				local left = facing:VectorToObjectSpace(wanted * R15_AIM - seen)
 				-- Fast enough: lean the same way without pushing, so they glide on.
 				local gliding = left:Dot(facing:VectorToObjectSpace(wanted)) <= 0
@@ -365,7 +370,9 @@ local function carryR15(player, myRoot, mode, stillWanted)
 				local direction = sideways and Vector3.new(left.X > 0 and 1 or -1, 0, 0)
 					or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
 				local speed = gliding and 0 or math.min(left:Dot(direction) / R15_GAIN, R15_MOST_PUSH)
-				leanOffset, leanPush = leanAgainst(direction), direction * speed - Vector3.new(0, 10, 0)
+				local turn = math.clamp(turned * R15_TURN_BACK, -R15_MOST_TURN, R15_MOST_TURN)
+				leanOffset = CFrame.Angles(0, turn, 0) * leanAgainst(direction)
+				leanPush = direction * speed - Vector3.new(0, 10, 0)
 			end
 		end
 		if now - cycleStart < R15_PUSH_TIME then
