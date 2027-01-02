@@ -82,9 +82,8 @@ local R15_REST = 0.01 -- studs closer than your body's thickness, so they never 
 -- To move them you lean from under their feet up against their hip and push. That also lifts them, so every push is
 -- followed by a short drop. Pushing and dropping take turns while you steer.
 local R15_PUSH_TIME, R15_DROP_TIME = 0.2, 0.25 -- seconds
--- Studs per second they gain in a push for every stud per second of yours. Their front and back give far less grip.
-local R15_SIDE_GAIN, R15_FRONT_GAIN = 14, 5
-local R15_SIDE_MOST, R15_FRONT_MOST = 4, 9 -- studs per second
+local R15_GAIN = 13 -- studs per second they gain in a push for every stud per second of yours
+local R15_MOST_PUSH = 4 -- studs per second
 local R15_PRESS, R15_REACH = 0.1, -0.03 -- studs you lean into their hip, and reach above it
 local R15_AIM = 1.3 -- pushes aim higher than the wanted speed, because they lose some between them
 local R15_TOO_FAST = 1.8 -- times the wanted speed before you stop them dead
@@ -364,9 +363,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 				local sideways = math.abs(left.X) > math.abs(left.Z)
 				local direction = sideways and Vector3.new(left.X > 0 and 1 or -1, 0, 0)
 					or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
-				local gain = sideways and R15_SIDE_GAIN or R15_FRONT_GAIN
-				local most = sideways and R15_SIDE_MOST or R15_FRONT_MOST
-				local speed = gliding and 0 or math.min(left:Dot(direction) / gain, most)
+				local speed = gliding and 0 or math.min(left:Dot(direction) / R15_GAIN, R15_MOST_PUSH)
 				leanOffset, leanPush = leanAgainst(direction), direction * speed - Vector3.new(0, 10, 0)
 			end
 		end
