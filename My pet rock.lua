@@ -7,6 +7,8 @@ local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local StarterGui = game:GetService("StarterGui")
 local TeleportService = game:GetService("TeleportService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local SoundService = game:GetService("SoundService")
 local LocalPlayer = Players.LocalPlayer
 
 local FIRST_FIRE_DELAY = 0.05 -- seconds on the rock before the first fire
@@ -25,6 +27,10 @@ local HOP_DELAY = 3 -- seconds to stay after the last target so a steal can regi
 local TELEPORT_TIMEOUT = 25
 local CONNECT_GRACE = 30 -- seconds after starting in which scriptnow may still be connecting
 local SECONDS_PER_DAY = 86400
+local PROMPT_CONFIRM = 1 -- seconds an automatic grab waits for the steal prompt before firing again
+local PROMPT_HOLD = 60 -- seconds to wait for an answer to the steal prompt before moving on
+local GRAB_SOUND = "rbxasset://sounds/electronicpingshort.wav"
+local GRAB_SOUND_REPEATS = 3
 
 local environment = type(getgenv) == "function" and getgenv() or _G
 local runToken = {}
@@ -41,6 +47,9 @@ local order = {}
 local autoEnabled = {}
 local autoDone = {}
 local rockLocked = false
+local farmTargets = {}
+local farmFinished = {} -- players the farm is done with on this server
+local openPrompt -- { player, at } while a steal prompt from an automatic grab waits for an answer
 
 -- scriptnow sets SNStop when it connects, which can be after this script resumed from a hop. That is not a stop.
 local startedBeforeScriptnow = stopCount == nil
@@ -192,6 +201,45 @@ local function lockToCenter(target)
 	end
 end
 
+-- The server sets Target to the victim's name when it opens the steal prompt.
+local function promptOpened(player)
+	return LocalPlayer:GetAttribute("Target") == player.Name
+end
+
+local function playGrabSound()
+	task.spawn(function()
+		for _ = 1, GRAB_SOUND_REPEATS do
+			local sound = Instance.new("Sound")
+			sound.SoundId = GRAB_SOUND
+			sound.Volume = 2
+			sound.Parent = SoundService
+			sound:Play()
+			task.delay(2, function() sound:Destroy() end)
+			task.wait(0.3)
+		end
+	end)
+end
+
+local function announceGrab(player, rockAge)
+	openPrompt = { player = player, at = os.clock() }
+	if farmTargets[player] then farmFinished[player] = true end
+	playGrabSound()
+	SN:Notify({
+		Title = "Rock grabbed",
+		Content = string.format("%s, %s. Confirm or cancel the steal prompt.", player.Name, formatAge(rockAge)),
+		Duration = 10,
+	})
+end
+
+local purchaseConnection
+purchaseConnection = MarketplaceService.PromptProductPurchaseFinished:Connect(function(userId)
+	if not running() then
+		purchaseConnection:Disconnect()
+	elseif userId == LocalPlayer.UserId then
+		openPrompt = nil
+	end
+end)
+
 local function grab(player)
 	if busy or not running() then return end
 	busy = true
@@ -200,6 +248,8 @@ local function grab(player)
 	local id = grabId
 	local result = "could not fire on " .. player.Name
 	local fires = 0
+	local automatic = autoEnabled[player] == true
+	local prompted = false
 	local returnHome, releaseCamera
 	local myAge, theirAge = ageSeconds(LocalPlayer), ageSeconds(player)
 
@@ -242,7 +292,12 @@ local function grab(player)
 			if not prompt:IsDescendantOf(workspace) or not prompt.Enabled then break end
 			fireproximityprompt(prompt)
 			fires += 1
-			if waitUntil(FIRE_GAP, stealWorked) then break end
+			if automatic then
+				prompted = waitUntil(PROMPT_CONFIRM, function() return promptOpened(player) end)
+				if prompted then break end
+			elseif waitUntil(FIRE_GAP, stealWorked) then
+				break
+			end
 		end
 	end)
 
@@ -253,6 +308,7 @@ local function grab(player)
 		task.wait()
 	end
 	if releaseCamera then releaseCamera() end
+	if prompted then announceGrab(player, theirAge) end
 	busy = false
 
 	if not ok then
@@ -260,6 +316,8 @@ local function grab(player)
 		setStatus("error, see console")
 	elseif fires == 0 then
 		setStatus(result)
+	elseif prompted then
+		setStatus("steal prompt open for " .. player.Name)
 	elseif stealWorked() then
 		setStatus(string.format("grabbed from %s (fires: %d)", player.Name, fires))
 	else
@@ -317,7 +375,6 @@ lockConnection = RunService.Heartbeat:Connect(function()
 	stowMyRock()
 end)
 
-local farmTargets = {}
 local teleporting = false
 local hopQueued = false
 
@@ -465,20 +522,20 @@ local function hop(active)
 end
 
 -- Returns how many targets are still worth waiting for, and the most seconds left on any of them.
-local function updateTargets(expired)
+local function updateTargets()
 	local minimum = MinimumAge:Get() * SECONDS_PER_DAY
 	local patience = PullOutTime:Get()
 	local now = os.clock()
 
 	for player in farmTargets do
 		local age = ageSeconds(player)
-		if player.Parent ~= Players or not age or age < minimum then releaseTarget(player) end
+		if player.Parent ~= Players or farmFinished[player] or not age or age < minimum then releaseTarget(player) end
 	end
 
 	local count, longest = 0, 0
 	for _, player in Players:GetPlayers() do
 		local age = ageSeconds(player)
-		if player == LocalPlayer or expired[player] or not age or age < minimum then continue end
+		if player == LocalPlayer or farmFinished[player] or not age or age < minimum then continue end
 
 		local target = farmTargets[player]
 		if not target then
@@ -491,7 +548,7 @@ local function updateTargets(expired)
 
 		local left = target.foundAt + patience - now
 		if left <= 0 and not busy then
-			expired[player] = true
+			farmFinished[player] = true
 			releaseTarget(player)
 			continue
 		end
@@ -505,14 +562,34 @@ local function updateTargets(expired)
 	return count, longest
 end
 
+-- Waits for an answer to the steal prompt. Other targets keep the time they had left.
+local function holdForPrompt(active)
+	local prompt = openPrompt
+	if farmFinished[prompt.player] then releaseTarget(prompt.player) end
+	local heldFrom = os.clock()
+	while active() and running() and openPrompt == prompt do
+		local left = PROMPT_HOLD - (os.clock() - prompt.at)
+		if left <= 0 then
+			openPrompt = nil
+			break
+		end
+		setFarmStatus(string.format("steal prompt open for %s, %ds to answer", prompt.player.Name, math.ceil(left)))
+		task.wait(0.1)
+	end
+	for _, target in farmTargets do target.foundAt += os.clock() - heldFrom end
+end
+
 local function farm(active)
-	local expired = {}
+	table.clear(farmFinished)
 	local emptySince
 	while active() and running() do
 		if os.clock() - startedAt < JOIN_SETTLE or not localPlayerReady() then
 			setFarmStatus("waiting for the server to load")
+		elseif openPrompt then
+			emptySince = nil
+			holdForPrompt(active)
 		else
-			local count, left = updateTargets(expired)
+			local count, left = updateTargets()
 			if count > 0 then
 				emptySince = nil
 				setFarmStatus(string.format("%d matching rock(s), %ds left", count, math.max(0, math.ceil(left))))
@@ -621,13 +698,15 @@ autoConnection = RunService.Heartbeat:Connect(function()
 		return
 	end
 
+	if openPrompt and os.clock() - openPrompt.at >= PROMPT_HOLD then openPrompt = nil end
+
 	local ready = localPlayerReady()
 	for player in autoEnabled do
 		if not heldRockHandle(player) then
 			autoDone[player] = nil
 			continue
 		end
-		if busy or not ready or autoDone[player] then continue end
+		if busy or openPrompt or not ready or autoDone[player] then continue end
 
 		local prompt = findPrompt(player)
 		if not prompt or not prompt.Enabled then continue end
