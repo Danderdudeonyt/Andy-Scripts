@@ -5,6 +5,7 @@ local SN = loadstring(game:HttpGet("https://scriptnow.net/ui/v1.luau"))()
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local StarterGui = game:GetService("StarterGui")
 local StarterPlayer = game:GetService("StarterPlayer")
@@ -78,6 +79,20 @@ local SPIN_FLUNG_SPEED = 250 -- studs per second at which a player counts as flu
 local SPIN_FLUNG_DISTANCE = 60 -- studs away from where they stood, same
 local SPIN_CONFIRM = 0.25 -- seconds they have to keep that speed; a single spike is not a fling
 local SPIN_RETURN = 0.3 -- seconds you are held still back at your old spot
+local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand on you lying flat
+local LIFT_DELAY = 0.5 -- seconds between you moving and seeing them move with you, until a lift has measured it
+local WALKING_SPEED = 6 -- studs per second; slower than this is measuring error, not walking
+local LIFT_SETTLE = 0.7 -- seconds under their feet before anything moves
+local SLIPPED_OFF = 4 -- studs below where they should be
+local ELEVATOR_SPEED = 30 -- studs per second
+local LAUNCH_TIME = 0.5 -- seconds
+local LAUNCHED_HEIGHT = 15 -- studs
+local JUMP_SPEED = 15 -- studs per second up at which they count as jumping
+local CONTROL_SPEED = 24
+local CONTROL_ACCELERATION = 40
+local CONTROL_CLEARANCE = 6 -- studs off the ground before you can steer
+local LID_OFFSET = 6.3 -- from standing on you to lying just above their head
+local LID_RISE = 4 -- studs per second
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
 
 local environment = type(getgenv) == "function" and getgenv() or _G
@@ -814,6 +829,8 @@ FlingStatus = FunSection:CreateLabel("Fling: off")
 local BringSection = FunTab:CreateSection("Player grab")
 local BringStatus
 local bringRun = 0
+local liftRun = 0
+local LiftHeight, LaunchPower
 
 local function setBringStatus(text)
 	if running() then BringStatus:SetText("Player grab: " .. text) end
@@ -1046,6 +1063,7 @@ end
 
 local function bringPlayers(targets)
 	bringRun += 1
+	liftRun += 1
 	local run = bringRun
 	local function stillWanted() return running() and bringRun == run end
 
@@ -1190,8 +1208,19 @@ local function spinInto(player, myRoot, rotation, stillWanted)
 	return flung
 end
 
+local function returnHome(myRoot, home)
+	local returned = os.clock()
+	while home and rootOf(LocalPlayer) == myRoot and os.clock() - returned < SPIN_RETURN do
+		myRoot.CFrame = home
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+		RunService.Heartbeat:Wait()
+	end
+end
+
 local function flingPlayers(targets)
 	playerFlingRun += 1
+	liftRun += 1
 	local run = playerFlingRun
 	local function stillWanted() return running() and playerFlingRun == run end
 
@@ -1235,15 +1264,7 @@ local function flingPlayers(targets)
 		end
 	end)
 
-	local homeOk, homeError = pcall(function()
-		local returned = os.clock()
-		while home and rootOf(LocalPlayer) == myRoot and os.clock() - returned < SPIN_RETURN do
-			myRoot.CFrame = home
-			myRoot.AssemblyLinearVelocity = Vector3.zero
-			myRoot.AssemblyAngularVelocity = Vector3.zero
-			RunService.Heartbeat:Wait()
-		end
-	end)
+	local homeOk, homeError = pcall(returnHome, myRoot, home)
 	if myHumanoid then myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end
 	if releaseCamera then releaseCamera() end
 	busy = false
@@ -1266,6 +1287,283 @@ PlayerFlingSection:CreateButton({
 PlayerFlingSection:CreateButton({ Name = "Fling all", Callback = function() flingPlayers(everyoneByDistance()) end })
 PlayerFlingSection:CreateButton({ Name = "Stop flinging", Callback = function() playerFlingRun += 1 end })
 PlayerFlingStatus = PlayerFlingSection:CreateLabel("Player fling: flings with your character, then returns you")
+
+local LiftSection = FunTab:CreateSection("Player lift")
+local LiftStatus
+
+local function setLiftStatus(text)
+	if running() then LiftStatus:SetText("Player lift: " .. text) end
+end
+
+local LIFT_KEYS = {
+	{ Enum.KeyCode.W, "LookVector", 1 },
+	{ Enum.KeyCode.S, "LookVector", -1 },
+	{ Enum.KeyCode.D, "RightVector", 1 },
+	{ Enum.KeyCode.A, "RightVector", -1 },
+}
+
+local function steeringVelocity()
+	if UserInputService:GetFocusedTextBox() then return Vector3.zero end
+	local view = workspace.CurrentCamera.CFrame
+	local direction = Vector3.zero
+	for _, key in LIFT_KEYS do
+		if UserInputService:IsKeyDown(key[1]) then direction += flat(view[key[2]]) * key[3] end
+	end
+	if direction.Magnitude > 0.01 then direction = direction.Unit end
+	if UserInputService:IsKeyDown(Enum.KeyCode.Space) then direction += Vector3.new(0, 1, 0) end
+	if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then direction -= Vector3.new(0, 1, 0) end
+	return direction * CONTROL_SPEED
+end
+
+-- Each mode returns the velocity the platform should have now, or nil and a message when it is done.
+-- ride: height and startHeight of the platform, readyFor (seconds since it last got under them),
+-- theirHeight (platform height at which they just stand on it), theirSpeed (up or down).
+local LIFT_MODES = {
+	elevator = function(ride)
+		local left = ride.startHeight + LiftHeight:Get() - ride.height
+		if left < 0.2 then return Vector3.zero, "holding" end
+		return Vector3.new(0, math.min(ELEVATOR_SPEED, left * 5), 0), "lifting"
+	end,
+	launch = function(ride)
+		if ride.readyFor < LAUNCH_TIME then return Vector3.new(0, LaunchPower:Get(), 0), "launching" end
+		if ride.theirHeight - ride.startHeight > LAUNCHED_HEIGHT then return nil, "launched" end
+		if ride.readyFor > LAUNCH_TIME + 2 * LIFT_DELAY then return nil, "could not launch" end
+		return Vector3.zero, "launching"
+	end,
+	control = function(ride)
+		-- On the ground they would stand on the floor as much as on you.
+		-- Steering waits until you see them up there, because that is when the delay is known.
+		if not ride.cleared then
+			if ride.height < ride.startHeight + CONTROL_CLEARANCE then
+				return Vector3.new(0, ELEVATOR_SPEED, 0), "picking up"
+			end
+			if ride.theirHeight < ride.height - 1 then return Vector3.zero, "picking up" end
+			ride.cleared = true
+		end
+		return steeringVelocity(), "WASD, Space and Ctrl move"
+	end,
+	superJump = function(ride)
+		if ride.jumpedAt and ride.now - ride.jumpedAt < LAUNCH_TIME then
+			return Vector3.new(0, LaunchPower:Get(), 0), "super jump for"
+		end
+		if not ride.jumpedAt and ride.theirSpeed > JUMP_SPEED then
+			ride.jumpedAt = ride.now
+			ride.height = ride.theirHeight
+			return Vector3.new(0, LaunchPower:Get(), 0), "super jump for"
+		end
+		if math.abs(ride.theirSpeed) < 2 and (not ride.jumpedAt or ride.now - ride.jumpedAt > LAUNCH_TIME + 2 * LIFT_DELAY) then
+			ride.jumpedAt = nil
+		end
+		-- Out of reach until they have landed, or they would land on you in the air.
+		ride.height = ride.theirHeight - (ride.jumpedAt and 20 or 0.2)
+		return Vector3.zero, "super jump for"
+	end,
+	noJump = function(ride, dt)
+		-- A lid just above their head. It rises slowly, so a jump cannot push it up.
+		local lid = ride.theirHeight + LID_OFFSET
+		ride.lid = math.min(lid, (ride.lid or lid) + LID_RISE * dt)
+		ride.height = ride.lid
+		return Vector3.zero, "no jumping for"
+	end,
+}
+local FREE_MODES = { superJump = true, noJump = true } -- they are not meant to stand on you all the time
+
+local liftDelay = LIFT_DELAY
+
+-- Your character lies flat under their feet, and their own game carries them along like on a moving floor.
+-- You see them, and they see you, late: where they will be is worked out from how you moved since.
+local function carryPlayer(player, myRoot, mode, stillWanted)
+	local theirRoot = rootOf(player)
+	local ride = { startHeight = theirRoot.Position.Y - STANDING_ON_YOU, under = os.clock() }
+	ride.height = ride.startHeight
+	local velocity, moved, walk = Vector3.zero, Vector3.zero, Vector3.zero
+	local trail = {}
+	local place = CFrame.new(theirRoot.Position)
+	local finished, lastText, fallingSince, failure
+
+	-- Going up at a steady speed, the delay is how long ago the platform was at the height they are at now.
+	local function measureDelay(now)
+		for index = #trail, 1, -1 do
+			local entry = trail[index]
+			if entry.height <= ride.theirHeight then
+				if entry.velocity.Y > 10 then
+					liftDelay += (math.clamp(now - entry.at, 0.1, 0.9) - liftDelay) * 0.3
+				end
+				return
+			end
+		end
+	end
+
+	local function hold()
+		if not myRoot.Parent then return end
+		myRoot.CFrame = place
+		myRoot.AssemblyLinearVelocity = velocity
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+	end
+
+	local function step(dt)
+		if finished or not theirRoot.Parent then return end
+		local now = os.clock()
+		moved += flat(velocity) * dt
+		ride.height += velocity.Y * dt
+		table.insert(trail, { at = now, moved = moved, velocity = velocity, height = ride.height })
+		while trail[2] and trail[2].at <= now - 1 do table.remove(trail, 1) end
+
+		ride.now = now
+		ride.readyFor = now - ride.under - LIFT_SETTLE
+		ride.theirHeight = theirRoot.Position.Y - STANDING_ON_YOU
+		ride.theirSpeed = theirRoot.AssemblyLinearVelocity.Y
+		if ride.theirSpeed > 10 and not FREE_MODES[mode] then measureDelay(now) end
+		local seen = trail[1] -- what you did when they were where you see them now
+		for index = #trail, 1, -1 do
+			if trail[index].at <= now - liftDelay then
+				seen = trail[index]
+				break
+			end
+		end
+
+		local wanted, text = Vector3.zero, "getting under"
+		if ride.readyFor > 0 then wanted, text = LIFT_MODES[mode](ride, dt) end
+		if not wanted then
+			finished = text
+			return
+		end
+		if text ~= lastText then
+			lastText = text
+			setLiftStatus(text .. " " .. player.Name)
+		end
+
+		local change = flat(wanted - velocity)
+		local most = CONTROL_ACCELERATION * dt
+		if change.Magnitude > most then change = change.Unit * most end
+		velocity = flat(velocity) + change + Vector3.new(0, wanted.Y, 0)
+
+		if not FREE_MODES[mode] and mode ~= "launch" then
+			if ride.theirHeight < seen.height - SLIPPED_OFF then
+				fallingSince = fallingSince or now
+				-- Wait until they have landed, then get under them again.
+				if now - fallingSince > LIFT_DELAY and math.abs(ride.theirSpeed) < 2 then
+					fallingSince = nil
+					ride.cleared = nil
+					ride.under = now
+					ride.height = ride.theirHeight
+					ride.startHeight = ride.theirHeight
+					velocity = Vector3.zero
+					trail = { { at = now, moved = moved, velocity = velocity, height = ride.height } }
+					seen = trail[1]
+				end
+			else
+				fallingSince = nil
+			end
+		end
+
+		local theirWalk = flat(theirRoot.AssemblyLinearVelocity - seen.velocity)
+		if theirWalk.Magnitude < WALKING_SPEED then theirWalk = Vector3.zero end
+		walk += (theirWalk - walk) * math.min(1, 6 * dt)
+		local spot = flat(theirRoot.Position) + (moved - seen.moved) + walk * liftDelay
+		place = CFrame.new(spot.X, ride.height, spot.Z) * CFrame.Angles(-math.pi / 2, 0, 0)
+	end
+
+	local beforePhysics = RunService.Stepped:Connect(hold)
+	local afterPhysics = RunService.Heartbeat:Connect(function(dt)
+		local ok, err = pcall(step, dt)
+		if not ok then
+			failure = err
+			finished = "error, see console"
+		end
+		hold()
+	end)
+	while stillWanted() and not finished and rootOf(LocalPlayer) == myRoot do
+		if rootOf(player) ~= theirRoot then
+			finished = "lost"
+		elseif theirRoot:IsGrounded() then
+			finished = "cannot lift a seated player:"
+		end
+		task.wait()
+	end
+	beforePhysics:Disconnect()
+	afterPhysics:Disconnect()
+	if failure then error(failure, 0) end
+	return finished and finished .. " " .. player.Name or "let go of " .. player.Name
+end
+
+local latestLift
+local function liftPlayer(player, mode)
+	liftRun += 1
+	local run = liftRun
+	latestLift = run
+	local function stillWanted() return running() and liftRun == run end
+	if not player then
+		setLiftStatus("pick a player first")
+		return
+	end
+	if not waitUntil(5, function() return not busy or not stillWanted() end) then
+		setLiftStatus("busy with a rock, try again")
+		return
+	end
+	if not stillWanted() then return end
+
+	busy = true
+	local result, myRoot, home, myHumanoid
+	local camera = workspace.CurrentCamera
+	local ok, err = pcall(function()
+		if not leaveSeat() or not rootOf(LocalPlayer) then
+			result = "your character cannot move right now"
+			return
+		end
+		if player.Parent ~= Players or not rootOf(player) then
+			result = player.Name .. " has no character right now"
+			return
+		end
+		stowMyRock()
+		myRoot = rootOf(LocalPlayer)
+		home = myRoot.CFrame
+		myHumanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
+		myHumanoid.PlatformStand = true
+		camera.CameraSubject = player.Character:FindFirstChildOfClass("Humanoid")
+		result = carryPlayer(player, myRoot, mode, stillWanted)
+	end)
+
+	if myHumanoid then
+		myHumanoid.PlatformStand = false
+		camera.CameraSubject = myHumanoid
+	end
+	local homeOk, homeError = pcall(returnHome, myRoot, home)
+	if myHumanoid then myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end
+	busy = false
+	if not ok or not homeOk then
+		warn("[Rock Grabber] player lift: " .. tostring(ok and homeError or err))
+		result = "error, see console"
+	end
+	if latestLift == run then setLiftStatus(result) end
+end
+
+local LiftTarget = LiftSection:CreateDropdown({ Name = "Player to lift", Players = true })
+for _, button in {
+	{ "Elevator", "elevator" },
+	{ "Launch up", "launch" },
+	{ "Control player", "control" },
+	{ "Super jump", "superJump" },
+	{ "No jump", "noJump" },
+} do
+	LiftSection:CreateButton({ Name = button[1], Callback = function() liftPlayer(LiftTarget:Get(), button[2]) end })
+end
+LiftSection:CreateButton({
+	Name = "Let go",
+	Callback = function() liftRun += 1 end,
+})
+LiftHeight = LiftSection:CreateSlider({
+	Name = "Elevator height",
+	Min = 10, Max = 500, Default = 50, Step = 10, Suffix = " studs",
+	Flag = "LiftHeight",
+})
+LaunchPower = LiftSection:CreateSlider({
+	Name = "Launch power",
+	Min = 60, Max = 300, Default = 120, Step = 10, Suffix = " studs/s",
+	Flag = "LaunchPower",
+})
+LiftStatus = LiftSection:CreateLabel("Player lift: carries them on your character")
 
 local AdminTab = Window:CreateTab({ Name = "Protection", Icon = "shield" })
 local AdminSection = AdminTab:CreateSection("Admin alert")
@@ -1639,6 +1937,7 @@ local function stopOtherModules()
 	FlingToggle:Set(false)
 	bringRun += 1
 	playerFlingRun += 1
+	liftRun += 1
 	for player in autoEnabled do setGrabSwitch(player, false) end
 	local lockWasOn = LockToggle:Get()
 	if lockWasOn then LockToggle:Set(false) end
