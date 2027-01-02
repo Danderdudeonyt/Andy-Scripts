@@ -1158,6 +1158,7 @@ local function spinInto(player, myRoot, rotation, stillWanted)
 
 	local flung = false
 	while stillWanted() and rootOf(LocalPlayer) == myRoot and os.clock() - startedFling < SPIN_TIMEOUT do
+		if theirRoot:IsGrounded() then break end
 		if rootOf(player) ~= theirRoot then
 			flung = player.Parent == Players
 			break
@@ -1188,7 +1189,7 @@ local function flingPlayers(targets)
 
 	busy = true
 	local flung, tried = 0, 0
-	local problem, myRoot, home, releaseCamera
+	local problem, myRoot, home, releaseCamera, myHumanoid
 	local ok, err = pcall(function()
 		if not leaveSeat() or not rootOf(LocalPlayer) then
 			problem = "your character cannot move right now"
@@ -1198,6 +1199,9 @@ local function flingPlayers(targets)
 		myRoot = rootOf(LocalPlayer)
 		home = myRoot.CFrame
 		releaseCamera = holdCamera()
+		-- Touching a chair next to someone would sit you down and fix you to the map.
+		myHumanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
 		for _, player in targets do
 			if not stillWanted() then break end
 			if rootOf(LocalPlayer) ~= myRoot then
@@ -1206,6 +1210,11 @@ local function flingPlayers(targets)
 			end
 			if player.Parent == Players and player ~= LocalPlayer and rootOf(player) then
 				tried += 1
+				-- A chair that is part of the map holds them in place.
+				if rootOf(player):IsGrounded() then
+					problem = player.Name .. " is sitting and cannot be flung"
+					continue
+				end
 				setPlayerFlingStatus("flinging " .. player.Name)
 				if spinInto(player, myRoot, home.Rotation, stillWanted) then flung += 1 end
 			end
@@ -1221,6 +1230,7 @@ local function flingPlayers(targets)
 			RunService.Heartbeat:Wait()
 		end
 	end)
+	if myHumanoid then myHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end
 	if releaseCamera then releaseCamera() end
 	busy = false
 	if not ok or not homeOk then
