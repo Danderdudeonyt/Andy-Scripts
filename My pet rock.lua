@@ -81,12 +81,20 @@ local SPIN_CONFIRM = 0.25 -- seconds they have to keep that speed; a single spik
 local SPIN_RETURN = 0.3 -- seconds you are held still back at your old spot
 local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand on you lying flat
 -- How a player moves while you are locked under their feet, measured in this game.
-local LIFT_DELAY = 0.5 -- seconds between you pushing and seeing them move
+local LIFT_DELAY = 0.5 -- seconds between you pushing and seeing them move, until a lift has measured it
 local PUSH_PER_STUD = 2300 -- studs per second squared for every stud you overlap their feet
+local SPEED_UP_TIME = 0.07 -- seconds before a push shows as movement
 local DROP_TIME = 0.05 -- seconds of a small gap under their feet
 local DROP_SPEED = 20 -- studs per second they lose in that time
 local MOST_SIDE_PUSH = 300 -- studs per second squared
 local SIDE_SPEED = 1 / 60 -- sideways speed to send for every stud per second squared of push
+local WALKING_ON_GROUND = 8 -- studs per second at which they count as walking
+local WALKING_IN_AIR = 50 -- same, faster than you ever steer them
+local KICK_OVERLAP = 0.35 -- studs
+local KICK_TIME = 0.05 -- seconds
+local KICK_SPEED = 60 -- studs per second a kick gives them
+local TOO_FAST = 150 -- studs per second sideways; they are dropped, because landing stops them
+local KICK_REST = -6 -- studs; where you wait between kicks
 local ELEVATOR_SPEED = 30 -- studs per second
 local LAUNCH_PUSH = 800 -- studs per second squared
 local LAUNCH_TIMEOUT = 5 -- seconds
@@ -1365,13 +1373,15 @@ local LIFT_MODES = {
 	end,
 }
 
+local liftDelay = LIFT_DELAY
+
 local function carryPlayer(player, myRoot, mode, stillWanted)
 	local theirRoot = rootOf(player)
 	local ride = { startHeight = theirRoot.Position.Y, startedAt = os.clock() }
 	local offset, push, spin = CFrame.new(0, -20, 0), Vector3.zero, 0
 	local sent = {} -- what you did to them that you cannot see yet
 	local dropDebt, dropLeft = 0, 0
-	local drift = Vector3.zero
+	local kickLeft = 0
 	local finished, lastText, failure
 
 	local function place(height)
@@ -1410,21 +1420,45 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		return dropping and -DROP_SPEED / DROP_TIME or 0
 	end
 
-	function ride:fly(height, wanted)
-		local climb = math.clamp((height - self.nextPosition.Y) * 1.2, -25, ELEVATOR_SPEED)
-		local up = self:pushVertically(math.clamp((climb - self.nextSpeed.Y) * 2.5, -100, 120))
-
-		-- A locked floor does not slow them down, so this has to. Drift is what they add by walking.
-		local off = wanted - flat(self.nextSpeed)
-		drift += off * self.dt * 1.5
-		if drift.Magnitude > MOST_SIDE_PUSH then drift = drift.Unit * MOST_SIDE_PUSH end
-		if off.Magnitude < 3 then drift *= 1 - math.min(1, self.dt * 2) end
-		local side = off * 2 + drift
-		if side.Magnitude > MOST_SIDE_PUSH then side = side.Unit * MOST_SIDE_PUSH end
-		push = theirRoot.CFrame.Rotation:VectorToObjectSpace(side * SIDE_SPEED)
+	local function pushSideways(acceleration)
+		if acceleration.Magnitude > MOST_SIDE_PUSH then acceleration = acceleration.Unit * MOST_SIDE_PUSH end
+		push = theirRoot.CFrame.Rotation:VectorToObjectSpace(acceleration * SIDE_SPEED)
 		spin = math.clamp(-theirRoot.AssemblyAngularVelocity.Y * 0.02, -1, 1)
-		-- The drift part only cancels their walking, so it is not expected to change their speed.
-		remember(side - drift + Vector3.new(0, up, 0), self.dt)
+		return acceleration
+	end
+
+	function ride:fly(height, wanted)
+		-- Walking on a locked floor speeds them up without end, and you would see it too late to stop it.
+		-- In the air the game slows them down by itself, so someone who walks is kept up with short kicks.
+		local theirWalk = flat(self.theirSpeed).Magnitude
+		if theirWalk > (self.flying and WALKING_IN_AIR or WALKING_ON_GROUND) then self.walks = true end
+		if not self.flying then
+			self.flying = true
+			if math.abs(self.theirSpeed.Y) < 2 then self.pushedAt = self.now end
+		elseif self.pushedAt and self.theirSpeed.Y > 5 then
+			liftDelay = math.clamp(self.now - self.pushedAt - SPEED_UP_TIME, 0.15, 0.9)
+			self.pushedAt = nil
+		end
+
+		local away = height - self.nextPosition.Y
+		if self.walks then
+			if kickLeft <= 0 and theirWalk < TOO_FAST and self.nextSpeed.Y < math.clamp(away * 1.2, -30, 40) - KICK_SPEED / 2 then kickLeft = KICK_TIME end
+			local kicking = kickLeft > 0
+			kickLeft -= self.dt
+			if kicking then
+				pushSideways((wanted - flat(self.theirSpeed)) * 5)
+				place(KICK_OVERLAP - STANDING_ON_YOU)
+			else
+				self:at(KICK_REST)
+			end
+			remember(Vector3.new(0, kicking and KICK_SPEED / KICK_TIME or -workspace.Gravity, 0), self.dt)
+			return
+		end
+
+		local climb = math.clamp(away * 1.2, -25, ELEVATOR_SPEED)
+		local up = self:pushVertically(math.clamp((climb - self.nextSpeed.Y) * 2.5, -100, 120))
+		local side = pushSideways((wanted - flat(self.nextSpeed)) * 2)
+		remember(side + Vector3.new(0, up, 0), self.dt)
 	end
 
 	-- Returns true once they have been pushed to full speed.
@@ -1448,7 +1482,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	local function step(dt)
 		if finished or not theirRoot.Parent then return end
 		local now = os.clock()
-		while sent[1] and sent[1].at < now - LIFT_DELAY do table.remove(sent, 1) end
+		while sent[1] and sent[1].at < now - liftDelay do table.remove(sent, 1) end
 		ride.now, ride.dt = now, math.max(dt, 1e-3)
 		ride.theirHeight = theirRoot.Position.Y
 		ride.theirSpeed = theirRoot.AssemblyLinearVelocity
@@ -1457,6 +1491,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		for _, done in sent do
 			position += speed * done.dt
 			speed += done.acceleration * done.dt
+			if position.Y < ride.startHeight and speed.Y < 0 then speed = flat(speed) end
 		end
 		ride.nextPosition, ride.nextSpeed = position, speed
 
