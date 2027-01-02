@@ -88,9 +88,8 @@ local SPEED_UP_TIME = 0.03 -- seconds before a push shows as movement
 -- would do too, but when a position arrives late they see you stay there, and that throws them far up.
 local SWEEPS = {
 	-- height below their middle and studs to either side, up speed it gives, seconds of contact
-	hold = { height = -3, reach = 6, speed = 39, contact = 0.03 },
-	hard = { height = -3, reach = 4, speed = 50, contact = 0.03 }, -- shorter is slower, which kicks harder
-	steer = { height = -3.25, reach = 4, speed = 36, contact = 0.04 }, -- softer, so more of it goes sideways
+	hold = { height = -3, reach = 4, speed = 42, contact = 0.03 },
+	steer = { height = -3.25, reach = 4, speed = 32, contact = 0.04 }, -- softer, so more of it goes sideways
 }
 local KICK_PERIOD = 0.13 -- seconds between two kicks, at least; positions are sent about every 0.05
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second the floor moves under their feet
@@ -99,7 +98,7 @@ local MOST_SIDE_KICK = 35 -- studs per second
 local HEIGHT_TRIM = 0.3 -- how fast a steady error in height is corrected
 local TRUST_SPEED = 4 -- how fast the calculated player is corrected by the one you see, per second
 local TRUST_HEIGHT = 4
-local LEARN_PUSH = 1.5 -- how fast a lift learns that its kicks are stronger or weaker than expected
+local LEARN_PUSH = 2.5 -- how fast a lift learns that its kicks are stronger or weaker than expected
 local MOST_LEARNED = 150 -- studs per second squared
 local AIR_BRAKE = 115 -- studs per second squared towards their walking speed while nothing is under them
 local TURN_TIME = 0.4 -- seconds to believe they walk in another direction than they face
@@ -1364,7 +1363,7 @@ local LIFT_MODES = {
 			ride.thrown = ride:launch()
 			return "super jump for"
 		end
-		ride:beside(SWEEPS.hard)
+		ride:beside(SWEEPS.hold)
 		if not ride.jumpedAt and ride.theirSpeed.Y > JUMP_SPEED then
 			ride.jumpedAt = ride.now
 			ride:startOver()
@@ -1460,8 +1459,8 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		local onGround = climb > 0 and self.theirHeight < self.startHeight + 3 and self.theirSpeed.Y < 10
 		if self:canKick() and (onGround or self.nextSpeed.Y < climb - usual.speed / 2) then
 			if not self.kickedAt and math.abs(self.theirSpeed.Y) < 2 then self.firstKick = self.now end
-			local sinking = climb - self.nextSpeed.Y > SWEEPS.hard.speed * 1.5
-			self:kick(sinking and SWEEPS.hard or usual, wanted)
+			local sinking = climb - self.nextSpeed.Y > usual.speed * 1.2
+			self:kick(sinking and SWEEPS.hold or usual, wanted)
 		end
 	end
 
@@ -1477,10 +1476,10 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 	-- Returns true once they have been kicked to full speed.
 	function ride:launch()
-		self:beside(SWEEPS.hard)
+		self:beside(SWEEPS.hold)
 		if self:canKick() and self.now - self.startedAt >= LOCK_TIME then
-			if LaunchPower:Get() - self.nextSpeed.Y < SWEEPS.hard.speed / 2 then return true end
-			self:kick(SWEEPS.hard)
+			if LaunchPower:Get() - self.nextSpeed.Y < SWEEPS.hold.speed / 2 then return true end
+			self:kick(SWEEPS.hold)
 		end
 		return false
 	end
