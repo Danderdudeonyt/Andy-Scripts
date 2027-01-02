@@ -74,6 +74,19 @@ local AIR_FLOOR = -3.8 -- studs; close enough to jump from, too far to stand on
 local AIR_FLOOR_TIME = 0.1 -- seconds the mid-air floor is there, and then gone again
 local LID_OFFSET = 2.2 -- studs; overlaps their head, which pushes them back down
 local RETURN_TIME = 0.3 -- seconds you are held still back at your old spot
+-- R15 players stand on a sensor under their hips instead of on their legs, so they need another grip. Measured in
+-- Murder Mystery 2. Lying under their feet you are their floor: the closer you are, the faster they rise, they never
+-- bounce and they stop dead sideways. Standing inside them, their sensor misses you and they follow your speed.
+local R15_RISE = 27.2 -- studs per second up for every stud you are closer than where they rest on you
+local R15_REST = 0.03 -- studs closer than your body's thickness, so they never lose their floor
+local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs; lower and their sensor feels you
+local R15_UP, R15_SINK = 1.25, 1.4 -- rising speed per speed of yours, and how fast they sink at none
+local R15_PUSH = 60 -- studs per second squared sideways for every stud per second you move
+local R15_SIDE_GAIN, R15_MOST_SIDE = 3, 90 -- per second, studs per second squared
+local R15_TURN = 0.9 -- radians per second you have to spin so that they do not turn
+local R15_TURN_GAIN, R15_MOST_TURN = 1.5, 2 -- per second, radians per second
+local R15_LEARN_TURN = 0.3
+local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you pull them down
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
 -- Holding on is what makes them faster: about 350000 studs per second more every second.
 local FLING_SPEED = 32000 -- studs per second
@@ -278,7 +291,133 @@ local function standingHeight(root, feet)
 	return floor and math.min(root.Position.Y, floor.Position.Y + feet) or root.Position.Y
 end
 
+-- Distance from a character's middle down to the bottom of what others can bump into.
+local function solidBottom(root)
+	local bottom = root.Size.Y / 2
+	for _, name in { "LowerTorso", "UpperTorso", "Torso" } do
+		local part = root.Parent:FindFirstChild(name)
+		if part then bottom = math.max(bottom, part.Size.Y / 2 - root.CFrame:PointToObjectSpace(part.Position).Y) end
+	end
+	return bottom
+end
+
+local function yawOf(frame)
+	local look = frame.LookVector
+	return math.atan2(-look.X, -look.Z)
+end
+
+local function carryR15(player, myRoot, mode, stillWanted)
+	local theirRoot = rootOf(player)
+	local theirHumanoid = player.Character:FindFirstChildOfClass("Humanoid")
+	local feet = theirRoot.Size.Y / 2 + theirHumanoid.HipHeight
+	local rest = R15_REST - feet - myRoot.Size.Z / 2 - 0.02
+	local inside = solidBottom(myRoot) - solidBottom(theirRoot) + R15_INSIDE
+	local startHeight = standingHeight(theirRoot, feet)
+	local goal = startHeight + (mode == "control" and CONTROL_CLEARANCE or 0)
+	local facing = yawOf(theirRoot.CFrame)
+	local turn = R15_TURN
+	local sent = {} -- what you did to them that you cannot see yet
+	local offset, push, spin = CFrame.new(0, -20, 0), Vector3.zero, Vector3.zero
+	local sinking = false
+	local lastText, failure, finished
+
+	local function lie(up)
+		offset = CFrame.new(0, rest + math.max(up, 0) / R15_RISE, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+		push, spin = Vector3.zero, Vector3.zero
+		table.clear(sent) -- their floor stops them sideways
+	end
+
+	local function stepInside(up, wanted, now, dt)
+		local seen = flat(theirRoot.AssemblyLinearVelocity)
+		local yaw = yawOf(theirRoot.CFrame)
+		for _, past in sent do
+			seen += past.side * past.dt
+			yaw += past.turn * past.dt
+		end
+		local side = (wanted - seen) * R15_SIDE_GAIN
+		if side.Magnitude > R15_MOST_SIDE then side = side.Unit * R15_MOST_SIDE end
+		local off = (facing - yaw + math.pi) % (2 * math.pi) - math.pi
+		turn = math.clamp(turn + off * R15_LEARN_TURN * dt, -R15_MOST_TURN, R15_MOST_TURN)
+		local turning = math.clamp(off * R15_TURN_GAIN, -R15_MOST_TURN, R15_MOST_TURN)
+		table.insert(sent, { at = now, dt = dt, side = side, turn = turning })
+
+		offset = CFrame.new(0, inside, 0)
+		-- What you send counts from where they face.
+		push = CFrame.Angles(0, -yaw, 0):VectorToWorldSpace(side * (1 / R15_PUSH))
+			+ Vector3.new(0, (up + R15_SINK) / R15_UP, 0)
+		spin = Vector3.new(0, turn + turning, 0)
+	end
+
+	local function step(dt)
+		if finished or not theirRoot.Parent then return end
+		local now = os.clock()
+		while sent[1] and now - sent[1].at > liftDelay do table.remove(sent, 1) end
+		local height = theirRoot.Position.Y
+		local text
+		if mode == "launch" then
+			offset, push, spin = CFrame.new(0, inside, 0), Vector3.new(0, FLING_SPEED, 0), Vector3.zero
+			text = "rocketing"
+		else
+			local steer = Vector3.zero
+			if mode == "elevator" then
+				goal = startHeight + LiftHeight:Get()
+				text = math.abs(goal - height) < 6 and "holding" or "lifting"
+			else
+				steer = steeringVelocity()
+				goal = math.clamp(goal + steer.Y * dt, height - 30, height + 30)
+				text = "WASD, Space and Ctrl move"
+			end
+			local up = math.clamp((goal - height) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
+			sinking = height > goal + (sinking and 0.3 or R15_TOO_HIGH)
+			if flat(steer).Magnitude > 0 or sinking then stepInside(up, flat(steer), now, dt) else lie(up) end
+		end
+		if text ~= lastText then
+			lastText = text
+			setLiftStatus(text .. " " .. player.Name)
+		end
+	end
+
+	local function hold()
+		if not myRoot.Parent or not theirRoot.Parent then return end
+		myRoot.CFrame = offset
+		myRoot.AssemblyLinearVelocity = push
+		myRoot.AssemblyAngularVelocity = spin
+		lockTo(myRoot, theirRoot)
+	end
+	local function showTruePosition()
+		if myRoot.Parent and theirRoot.Parent then myRoot.CFrame = theirRoot.CFrame * offset end
+	end
+
+	RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Camera.Value - 10, showTruePosition)
+	local beforePhysics = RunService.Stepped:Connect(hold)
+	local afterPhysics = RunService.Heartbeat:Connect(function(dt)
+		local ok, err = pcall(function()
+			step(dt)
+			hold()
+		end)
+		if not ok then failure = failure or err end
+	end)
+	while stillWanted() and not finished and not failure and rootOf(LocalPlayer) == myRoot do
+		if rootOf(player) ~= theirRoot then
+			finished = mode == "launch" and player.Parent == Players and "rocketed" or "lost"
+		elseif theirRoot:IsGrounded() then
+			finished = "cannot lift a seated player:"
+		end
+		task.wait()
+	end
+	RunService:UnbindFromRenderStep(RENDER_BIND_NAME)
+	beforePhysics:Disconnect()
+	afterPhysics:Disconnect()
+	if failure then error(failure, 0) end
+	return (finished or "let go of") .. " " .. player.Name
+end
+
+local R15_MODES = { elevator = true, control = true, launch = true }
+
 local function carryPlayer(player, myRoot, mode, stillWanted)
+	local rig = player.Character:FindFirstChildOfClass("Humanoid").RigType
+	if rig == Enum.HumanoidRigType.R15 and R15_MODES[mode] then return carryR15(player, myRoot, mode, stillWanted) end
+
 	local theirRoot = rootOf(player)
 	local theirHumanoid = player.Character:FindFirstChildOfClass("Humanoid")
 	local fit = fitTo(theirRoot, myRoot)
