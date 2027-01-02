@@ -21,9 +21,11 @@ local MarketplaceService = game:GetService("MarketplaceService")
 local SoundService = game:GetService("SoundService")
 local LocalPlayer = Players.LocalPlayer
 
-local FIRST_FIRE_DELAY = 0.05 -- seconds on the rock before the first fire
-local FIRE_GAP = 0.12 -- seconds between fires
-local MAX_FIRES = 5
+-- The server ignores a fire until it has seen you arrive, and a rock may be out for only a moment.
+local FIRE_GAP = 0.05 -- seconds between fires
+local FIRE_TIME = 2 -- seconds to keep firing at one rock
+local LATE_PROMPT = 0.3 -- seconds to keep watching for the steal prompt once the rock is gone
+local AUTO_RETRY = 1 -- seconds before the switch tries again on a rock that stays out
 local LATE_CONFIRM_TIME = 2 -- seconds to keep watching for a slow server update after returning
 local AGE_JUMP = 10 -- seconds your own rock must gain at once to count as a steal
 local CAMERA_BIND_NAME = "RockGrabberCameraHold"
@@ -37,7 +39,6 @@ local HOP_DELAY = 3 -- seconds to stay after the last target so a steal can regi
 local TELEPORT_TIMEOUT = 25
 local CONNECT_GRACE = 30 -- seconds after starting in which scriptnow may still be connecting
 local SECONDS_PER_DAY = 86400
-local PROMPT_CONFIRM = 1 -- seconds an automatic grab waits for the steal prompt before firing again
 local PROMPT_HOLD = 60 -- seconds to wait for an answer to the steal prompt before moving on
 local GRAB_SOUND = "rbxasset://sounds/electronicpingshort.wav"
 local GRAB_SOUND_REPEATS = 3
@@ -258,10 +259,16 @@ local function lockToCenter(target)
 	end
 end
 
--- The server sets Target to the victim's name when it opens the steal prompt.
-local function promptOpened(player)
-	return LocalPlayer:GetAttribute("Target") == player.Name
-end
+-- The server sets Target to the victim's name when it opens the steal prompt, and leaves it there. So only
+-- a change counts, or Roblox being asked to show a purchase.
+local promptSeenAt = -math.huge
+local function promptSeen() promptSeenAt = os.clock() end
+local promptSignals = { LocalPlayer:GetAttributeChangedSignal("Target"):Connect(function()
+	if LocalPlayer:GetAttribute("Target") then promptSeen() end
+end) }
+pcall(function()
+	table.insert(promptSignals, MarketplaceService.PromptProductPurchaseRequested:Connect(promptSeen))
+end)
 
 local function playPings(count, pitch)
 	task.spawn(function()
@@ -293,6 +300,7 @@ local purchaseConnection
 purchaseConnection = MarketplaceService.PromptProductPurchaseFinished:Connect(function(userId, _, bought)
 	if not running() then
 		purchaseConnection:Disconnect()
+		for _, signal in promptSignals do signal:Disconnect() end
 	elseif userId == LocalPlayer.UserId then
 		openPrompt = nil
 		if takeback then takeback.answer = bought and "bought" or "cancelled" end
@@ -346,18 +354,16 @@ local function grab(player)
 			return
 		end
 
-		task.wait(FIRST_FIRE_DELAY)
-		while running() and fires < MAX_FIRES do
+		local startedFiring = os.clock()
+		local function opened() return promptSeenAt >= startedFiring end
+		while running() and not prompted and os.clock() - startedFiring < FIRE_TIME do
 			if not prompt:IsDescendantOf(workspace) or not prompt.Enabled then break end
 			fireproximityprompt(prompt)
 			fires += 1
-			if automatic then
-				prompted = waitUntil(PROMPT_CONFIRM, function() return promptOpened(player) end)
-				if prompted then break end
-			elseif waitUntil(FIRE_GAP, stealWorked) then
-				break
-			end
+			prompted = waitUntil(FIRE_GAP, opened)
+			if stealWorked() then break end
 		end
+		if fires > 0 and not prompted then prompted = waitUntil(LATE_PROMPT, opened) end
 	end)
 
 	if returnHome then
@@ -367,8 +373,13 @@ local function grab(player)
 		task.wait()
 	end
 	if releaseCamera then releaseCamera() end
-	if prompted then announceGrab(player, theirAge) end
+	if automatic and prompted then announceGrab(player, theirAge) end
 	busy = false
+	if automatic and not prompted then
+		task.delay(AUTO_RETRY, function()
+			if not busy and not openPrompt then autoDone[player] = nil end
+		end)
+	end
 
 	if not ok then
 		warn("[Rock Grabber] " .. tostring(err))
@@ -385,7 +396,7 @@ local function grab(player)
 			local worked = waitUntil(LATE_CONFIRM_TIME, stealWorked)
 			if id ~= grabId then return end
 			setStatus(worked and ("grabbed from " .. player.Name .. " (slow server)")
-				or ("fired on " .. player.Name .. ", no age change seen"))
+				or ("fired on " .. player.Name .. ", no steal prompt opened"))
 		end)
 	end
 end
