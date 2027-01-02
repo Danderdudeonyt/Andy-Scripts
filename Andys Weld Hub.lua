@@ -82,10 +82,13 @@ local R15_REST = 0.01 -- studs closer than your body's thickness, so they never 
 -- To move them you lean from under their feet up against their hip and push. That also lifts them, so every push is
 -- followed by a short drop. Pushing and dropping take turns while you steer.
 local R15_PUSH_TIME, R15_DROP_TIME = 0.2, 0.25 -- seconds
-local R15_TRAVEL = 1.9 -- studs they move per push for every stud per second of yours
-local R15_LEAST_PUSH, R15_MOST_PUSH = 2, 12 -- studs per second
-local R15_DROP_PER_STUD = 0.03 -- seconds more drop for every stud they are too high
-local R15_LEAST_DROP, R15_MOST_DROP = 0.05, 0.45 -- seconds
+local R15_GAIN = 8 -- studs per second they gain in a push for every stud per second of yours
+local R15_MOST_PUSH = 6 -- studs per second
+local R15_PRESS = 0.05 -- studs you reach into their hip, so the push never misses
+local R15_AIM = 1.3 -- pushes aim higher than the wanted speed, because they lose some between them
+local R15_RUNAWAY = 50 -- studs per second too fast before you stop them dead instead of pushing back
+local R15_DROP_PER_STUD = 0.015 -- seconds more drop for every stud they are too high
+local R15_LEAST_DROP, R15_MOST_DROP = 0.08, 0.4 -- seconds
 -- They only ever rise on you, so going down is letting them drop and catching them again.
 local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you let them drop
 local R15_SINK_DROP, R15_SINK_CATCH = 0.15, 0.12 -- seconds
@@ -319,7 +322,6 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local goal = startHeight + (mode == "control" and CONTROL_CLEARANCE or 0)
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local sinking = false
-	local toMove = Vector3.zero -- studs they still have to go sideways
 	local cycleStart, dropTime, leanOffset, leanPush
 	local lastText, failure, finished
 
@@ -330,7 +332,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local function lie(up)
 		offset = CFrame.new(0, rest + math.max(up, 0) / R15_RISE, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
 		push = Vector3.zero
-		cycleStart, toMove = nil, Vector3.zero
+		cycleStart = nil
 	end
 
 	-- Your side runs from under their middle up against the hip that faces away from where they should go.
@@ -338,26 +340,28 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local halfBody = math.abs(direction.X) > 0.5 and theirRoot.Size.X / 2 or theirRoot.Size.Z / 2
 		local high = -0.4 * theirRoot.Size.Y
 		local low = math.max(0.01 - feet, high - 1.1 * myRoot.Size.Y)
-		local foot, hip = Vector3.new(0, low, 0), Vector3.new(0, high, 0) - direction * halfBody
+		local foot, hip = Vector3.new(0, low, 0), Vector3.new(0, high, 0) - direction * (halfBody - R15_PRESS)
 		local along = (hip - foot).Unit
 		local outward = (direction * along.Y - Vector3.yAxis * along:Dot(direction)).Unit
 		return CFrame.fromMatrix((foot + hip) / 2 - outward * myRoot.Size.X / 2, outward, along, outward:Cross(along))
 	end
 
-	local function shove(wanted, height, now, dt)
-		if not cycleStart then toMove = wanted * (R15_PUSH_TIME + R15_DROP_TIME) end
-		toMove += wanted * dt
+	local function shove(wanted, height, now)
 		if not cycleStart or now - cycleStart >= R15_PUSH_TIME + dropTime then
 			cycleStart = now
 			dropTime = math.clamp(R15_DROP_TIME + (height - goal) * R15_DROP_PER_STUD, R15_LEAST_DROP, R15_MOST_DROP)
-			-- You can only push squarely against one of their four sides, so take the one with the most way left.
-			local facing = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0)
-			local left = facing:VectorToObjectSpace(toMove)
-			local sideways = math.abs(left.X) > math.abs(left.Z)
-			local direction = sideways and Vector3.new(math.sign(left.X), 0, 0) or Vector3.new(0, 0, math.sign(left.Z))
-			local speed = math.clamp(left:Dot(direction) / R15_TRAVEL, R15_LEAST_PUSH, R15_MOST_PUSH)
-			toMove -= facing:VectorToWorldSpace(direction * speed * R15_TRAVEL)
-			leanOffset, leanPush = leanAgainst(direction), direction * speed - Vector3.new(0, 10, 0)
+			local missing = wanted * R15_AIM - flat(theirRoot.AssemblyLinearVelocity)
+			if missing.Magnitude > wanted.Magnitude * R15_AIM + R15_RUNAWAY then
+				leanOffset, leanPush = CFrame.new(0, rest, 0) * CFrame.Angles(-math.pi / 2, 0, 0), Vector3.zero
+			else
+				-- You can only push squarely against one of their four sides, so take the one that helps most.
+				local left = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0):VectorToObjectSpace(missing)
+				local sideways = math.abs(left.X) > math.abs(left.Z)
+				local direction = sideways and Vector3.new(left.X > 0 and 1 or -1, 0, 0)
+					or Vector3.new(0, 0, left.Z > 0 and 1 or -1)
+				local speed = math.min(left:Dot(direction) / R15_GAIN, R15_MOST_PUSH)
+				leanOffset, leanPush = leanAgainst(direction), direction * speed - Vector3.new(0, 10, 0)
+			end
 		end
 		if now - cycleStart < R15_PUSH_TIME then
 			offset, push = leanOffset, leanPush
@@ -387,7 +391,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 			local up = math.clamp((goal - height) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
 			sinking = height > goal + (sinking and 0.3 or R15_TOO_HIGH)
 			if flat(steer).Magnitude > 0 then
-				shove(flat(steer), height, now, dt)
+				shove(flat(steer), height, now)
 			else
 				lie(up)
 				if sinking and now % (R15_SINK_DROP + R15_SINK_CATCH) < R15_SINK_DROP then letDrop() end
