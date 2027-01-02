@@ -109,10 +109,10 @@ local R15_SEEN_LATE = 0.42 -- seconds until you see what you did to them
 -- pushing and dropping.
 local R15_FOLLOW = 105 -- studs per second squared for every stud per second you move
 local R15_FOLLOW_GAIN, R15_MOST_FOLLOW = 4, 250 -- per second, studs per second squared
--- Touching them also lifts them, the harder the more you outweigh them. How hard is learned from what they really do.
-local R15_FOLLOW_GAP = 0.1 -- studs lower than right under their feet. Closer lifts them far more
-local R15_LIFT_GUESS, R15_LIFT_PER_WEIGHT = 40, 400 -- studs per second squared, the same for every time you outweigh them
-local R15_MOST_LIFT, R15_LEARN_LIFT = 900, 2 -- studs per second squared, per second
+-- Any closer to their feet and your body also lifts them by itself, far more the more you outweigh them.
+local R15_FOLLOW_GAP = 0.2 -- studs lower than right under their feet
+local R15_LIFT_GUESS = 20 -- studs per second squared they still rise by themselves. Learned from what they really do
+local R15_MOST_LIFT, R15_LEARN_LIFT = 300, 1 -- studs per second squared, per second
 local R15_RUNAWAY = 70 -- studs per second up at which you let go until they come down again
 local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs for the launch
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
@@ -363,8 +363,9 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local lifting = 0 -- the speed they go up at, nil while nothing holds them
 	local sent = {} -- speed you gave them that you cannot see yet
 	local expected = {} -- how fast you thought they would be by the time you see it
-	local lift = R15_LIFT_GUESS + R15_LIFT_PER_WEIGHT * math.max(0, myRoot.AssemblyMass / theirRoot.AssemblyMass - 1)
+	local lift = R15_LIFT_GUESS
 	local runaway = false
+	local touchingSince -- nil while you let them go
 	local pushedAt, calmSince, leanOffset, leanPush
 	local creep = R15_CREEP_GUESS
 	local stuck = false -- something above them keeps them from rising
@@ -477,7 +478,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local speed = theirRoot.AssemblyLinearVelocity
 		local height = theirRoot.Position.Y + speed.Y * R15_SEEN_LATE
 		-- What they do beyond what was expected of them is the lift that was not accounted for.
-		if expected[1] and expected[1].at <= now - R15_SEEN_LATE and theirRoot.Position.Y > startHeight + 1 then
+		if touchingSince and now - touchingSince > R15_SEEN_LATE * 2 and theirRoot.Position.Y > startHeight + 1 then
 			local wrong = (speed.Y - expected[1].speed) / R15_SEEN_LATE
 			lift = math.clamp(lift + wrong * R15_LEARN_LIFT * dt, -R15_MOST_LIFT, R15_MOST_LIFT)
 		end
@@ -489,9 +490,11 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		runaway = theirRoot.AssemblyLinearVelocity.Y > (runaway and 0 or R15_RUNAWAY)
 		if runaway then
 			letDrop()
+			touchingSince = nil
 			table.insert(sent, { at = now, gain = Vector3.new(0, -workspace.Gravity * dt, 0) })
 			return
 		end
+		touchingSince = touchingSince or now
 		local up = math.clamp((goal - height) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
 		local pull = (wanted + Vector3.new(0, up, 0) - speed) * R15_FOLLOW_GAIN
 		if pull.Magnitude > R15_MOST_FOLLOW then pull = pull.Unit * R15_MOST_FOLLOW end
