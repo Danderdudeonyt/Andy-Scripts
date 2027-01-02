@@ -82,13 +82,14 @@ local SPIN_RETURN = 0.3 -- seconds you are held still back at your old spot
 local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand on you lying flat
 -- How a player moves while you are locked under their feet, measured in this game.
 local LIFT_DELAY = 0.5 -- seconds between you pushing and seeing them move, until a lift has measured it
-local PUSH_PER_STUD = 2300 -- studs per second squared for every stud you overlap their feet
 local LOCK_TIME = 0.5 -- seconds until they see you under them, before anything else starts
 local SPEED_UP_TIME = 0.03 -- seconds before a push shows as movement
 local KICK_OVERLAP = 0.5 -- studs
 local KICK_TIME = 0.067 -- seconds; positions are sent about every 0.05, so shorter kicks get lost
 local KICK_PERIOD = 0.13 -- seconds between the starts of two kicks, at least
 local KICK_SPEED = 38 -- studs per second a kick gives them
+local HARD_KICK_OVERLAP = 1 -- studs; for launching
+local HARD_KICK_SPEED = 160
 local KICK_REST = -20 -- studs; where you wait between kicks. At -6 you still count as a floor they run on
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second the floor moves under their feet
 local SIDE_CAUTION = 0.35 -- how much of a wrong sideways speed one kick corrects
@@ -101,7 +102,6 @@ local TURN_TIME = 0.4 -- seconds to believe they walk in another direction than 
 local AIR_LOSS = 9 -- studs per second the air takes back between two kicks, averaged
 local AIR_FLOOR_TIME = 0.1 -- seconds the mid-air floor is there, and then gone again
 local ELEVATOR_SPEED = 30 -- studs per second
-local LAUNCH_PUSH = 400 -- studs per second squared
 local LAUNCH_TIMEOUT = 5 -- seconds
 local LAUNCHED_HEIGHT = 15 -- studs
 local JUMP_SPEED = 15 -- studs per second up at which they count as jumping
@@ -1403,7 +1403,10 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		push, spin = Vector3.zero, 0
 	end
 
-	function ride:away() self:at(-20) end
+	function ride:away()
+		self:at(KICK_REST)
+		remember(Vector3.new(0, -workspace.Gravity, 0), self.dt)
+	end
 
 	-- Their feet push off against you, and since you move along with them, every step would make them
 	-- faster without end. So under someone who walks you move backwards at their walking speed.
@@ -1463,14 +1466,27 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		end
 	end
 
-	-- Returns true once they have been pushed to full speed.
+	-- Returns true once they have been kicked to full speed.
 	function ride:launch()
-		local missing = LaunchPower:Get() - self.nextSpeed.Y
-		local up = missing > 5 and math.min(LAUNCH_PUSH, missing / self.dt) or 0
-		place(up / PUSH_PER_STUD - STANDING_ON_YOU)
-		pushSideways()
-		remember(Vector3.new(0, up, 0), self.dt)
-		return up == 0
+		local sinceKick = self.now - (self.kickedAt or 0)
+		if sinceKick >= KICK_PERIOD then
+			local missing = LaunchPower:Get() - self.nextSpeed.Y
+			if missing < KICK_SPEED then
+				self:away()
+				return true
+			end
+			self.kickedAt, sinceKick = self.now, 0
+			self.power = math.min(missing, HARD_KICK_SPEED)
+			pushSideways()
+		end
+		if sinceKick < KICK_TIME then
+			place(KICK_OVERLAP + (HARD_KICK_OVERLAP - KICK_OVERLAP) * (self.power - KICK_SPEED) / (HARD_KICK_SPEED - KICK_SPEED) - STANDING_ON_YOU)
+			remember(Vector3.new(0, self.power / KICK_TIME - workspace.Gravity, 0), self.dt)
+		else
+			place(KICK_REST)
+			remember(Vector3.new(0, -workspace.Gravity, 0), self.dt)
+		end
+		return false
 	end
 
 	local function hold()
