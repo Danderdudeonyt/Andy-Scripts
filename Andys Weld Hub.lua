@@ -100,6 +100,7 @@ local R15_TURN_BACK, R15_MOST_TURN = 0.4, math.rad(4) -- radians per radian they
 local R15_TOO_LOW = 7 -- studs below the wanted height where you lift them before pushing. Pushed on the ground they shoot off
 -- They only ever rise on you, so going down is letting them drop and catching them again.
 local R15_TOO_HIGH = 2.5 -- studs above the wanted height before you let them drop
+local R15_CEILING_TIME, R15_CEILING_RISE = 1, 3 -- seconds, studs per second they should rise at but do not
 local R15_MOST_FALL = 60 -- studs per second
 local R15_CATCH = 600 -- studs per second squared that stop their fall once you are under them again
 local R15_GRIP_RISE = 1 -- studs per second they always rise a little. Any less and they can slip off
@@ -363,6 +364,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local lift = R15_LIFT_GUESS
 	local pushedAt, calmSince, leanOffset, leanPush
 	local creep = R15_CREEP_GUESS
+	local stuck = false -- something above them keeps them from rising
 	local lastWay = Vector3.zero
 	-- Which way you push them next. Your head already points away from there while you lie under them, so that getting up
 	-- to push never swings you through them.
@@ -381,8 +383,9 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		table.insert(did, { at = now, dt = dt, lift = lifting })
 		while did[1].at < now - R15_SEEN_LATE do table.remove(did, 1) end
 		local height, speed = theirRoot.Position.Y, theirRoot.AssemblyLinearVelocity
+		local ground = math.min(startHeight, height) -- they can be over lower ground by now
 		-- Held for a while, so what you see them do should be what you meant.
-		if calmSince and now - calmSince > R15_SEEN_LATE * 1.5 and did[1].lift and height > startHeight + 1 then
+		if calmSince and now - calmSince > R15_SEEN_LATE * 1.5 and did[1].lift and height > startHeight + 1 and not stuck then
 			local wrong = math.clamp(speed.Y - did[1].lift, -5, 5)
 			creep = math.clamp(creep + wrong * R15_LEARN_CREEP * dt, 0, R15_MOST_CREEP)
 		end
@@ -393,7 +396,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 				speed -= Vector3.new(0, workspace.Gravity * past.dt, 0)
 			end
 			height += speed.Y * past.dt
-			if height < startHeight and speed.Y < 0 then height, speed = startHeight, flat(speed) end
+			if height < ground and speed.Y < 0 then height, speed = ground, flat(speed) end
 		end
 		return height, speed
 	end
@@ -499,6 +502,9 @@ local function carryR15(player, myRoot, mode, stillWanted)
 			else
 				steer = steeringVelocity()
 				goal = math.clamp(goal + steer.Y * dt, height - 30, height + 30)
+				stuck = calmSince ~= nil and now - calmSince > R15_CEILING_TIME and lifting > R15_CEILING_RISE
+					and math.abs(theirRoot.AssemblyLinearVelocity.Y) < 1
+				if stuck then goal = height + R15_GRIP_RISE end
 				text = "WASD, Space and Ctrl move"
 			end
 			local nowHeight, nowSpeed = predict(now, dt)
