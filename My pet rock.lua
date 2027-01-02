@@ -55,6 +55,11 @@ local FLING_ROUND = 4 -- rocks per round before returning home
 local FLING_REST = 0.6 -- seconds at home between rounds, which lets grabs and hops run
 local FLING_SPEED = 12000 -- studs per second other players see your character hit the rock with
 local FLING_RANGE = 3000 -- studs; rocks further away than this have already left the map
+local BRING_SPEED = 45 -- studs per second the rock pushes a player towards you
+local BRING_DISTANCE = 12 -- studs from you at which a player counts as brought
+local BRING_TIMEOUT = 15 -- seconds per player
+local BRING_SLIP = 10 -- studs a player may fall behind the rock's front before it goes behind them again
+local BRING_RANGE = 2000 -- studs
 local FLUNG_SPEED = 150 -- a rock faster than this counts as sent flying
 
 local environment = type(getgenv) == "function" and getgenv() or _G
@@ -786,6 +791,157 @@ local FlingToggle = FunSection:CreateToggle({
 })
 FlingStatus = FunSection:CreateLabel("Fling: off")
 
+local BringSection = FunTab:CreateSection("Player grab")
+local BringStatus
+local bringRun = 0
+
+local function setBringStatus(text)
+	if running() then BringStatus:SetText("Player grab: " .. text) end
+end
+
+-- Only a rock on its leash is solid for other players, and only its simulator can move it for everyone.
+local function myLeashedRock()
+	local handle = heldRockHandle(LocalPlayer)
+	local rope = handle and handle:FindFirstChildOfClass("RopeConstraint")
+	if not rope then return nil, nil, "pull your rock out and press WALK first" end
+	if type(isnetworkowner) == "function" and not isnetworkowner(handle) then
+		return nil, nil, "the server controls your rock right now, try again"
+	end
+	return handle, rope
+end
+
+local function rootOf(player)
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	return humanoid and humanoid.Health > 0 and character:FindFirstChild("HumanoidRootPart") or nil
+end
+
+local function flat(vector)
+	return Vector3.new(vector.X, 0, vector.Z)
+end
+
+-- Places the rock behind the player and moves its front edge towards you at a steady speed.
+local function pushToMe(player, handle, stillWanted)
+	local radius = math.max(handle.Size.X, handle.Size.Z) / 2
+	local deadline = os.clock() + BRING_TIMEOUT
+	local front -- studs left between the rock's front edge and you
+	local last = os.clock()
+
+	while stillWanted() and os.clock() < deadline do
+		local myRoot, theirRoot = rootOf(LocalPlayer), rootOf(player)
+		if not myRoot or not theirRoot or not handle:IsDescendantOf(workspace) then return false end
+		local offset = flat(theirRoot.Position - myRoot.Position)
+		local distance = offset.Magnitude
+		if distance <= BRING_DISTANCE then return true end
+		if not (distance < BRING_RANGE) then return false end
+
+		local now = os.clock()
+		local away = offset.Unit
+		if not front or distance > front + BRING_SLIP or distance < front - BRING_SLIP then front = distance + 4 end
+		front = math.max(front - BRING_SPEED * (now - last), BRING_DISTANCE - 2)
+		last = now
+
+		local center = myRoot.Position + away * (front + radius)
+		handle.CFrame = CFrame.new(center.X, theirRoot.Position.Y, center.Z)
+		handle.AssemblyLinearVelocity = away * -BRING_SPEED
+		handle.AssemblyAngularVelocity = Vector3.zero
+		RunService.Heartbeat:Wait()
+	end
+	return false
+end
+
+-- The rock can be huge, so putting it back beside you would push the brought players away again.
+local function parkingSpot(handle, restOffset, broughtPlayers)
+	local myRoot = rootOf(LocalPlayer)
+	if not myRoot then return nil end
+	local side = Vector3.zero
+	for _, player in broughtPlayers do
+		local root = rootOf(player)
+		local offset = root and flat(root.Position - myRoot.Position)
+		if offset and offset.Magnitude > 0.1 then side += offset.Unit end
+	end
+	if side.Magnitude < 0.1 then return myRoot.Position + restOffset end
+	local radius = math.max(handle.Size.X, handle.Size.Z) / 2
+	return myRoot.Position - side.Unit * (radius + 4) + Vector3.new(0, restOffset.Y, 0)
+end
+
+local function bringPlayers(targets)
+	bringRun += 1
+	local run = bringRun
+	local function stillWanted() return running() and bringRun == run end
+
+	if not waitUntil(2, function() return not busy end) then
+		setBringStatus("busy with a rock, try again")
+		return
+	end
+	local handle, rope, problem = myLeashedRock()
+	if not handle then
+		setBringStatus(problem)
+		return
+	end
+
+	busy = true
+	local myRoot = rootOf(LocalPlayer)
+	local restOffset = myRoot and handle.Position - myRoot.Position
+	local collided, roped = handle.CanCollide, rope.Enabled
+	local brought, tried = {}, 0
+	local ok, err = pcall(function()
+		-- These two only change here: others still see a solid rock, but it cannot push or drag you.
+		handle.CanCollide = false
+		rope.Enabled = false
+		for _, player in targets do
+			if not stillWanted() or not handle:IsDescendantOf(workspace) then break end
+			if player.Parent == Players and player ~= LocalPlayer and rootOf(player) then
+				tried += 1
+				setBringStatus("bringing " .. player.Name)
+				if pushToMe(player, handle, stillWanted) then table.insert(brought, player) end
+			end
+		end
+	end)
+
+	if handle:IsDescendantOf(workspace) then
+		local spot = restOffset and parkingSpot(handle, restOffset, brought)
+		if spot then handle.CFrame = CFrame.new(spot) end
+		handle.AssemblyLinearVelocity = Vector3.zero
+		handle.AssemblyAngularVelocity = Vector3.zero
+		rope.Enabled = roped
+		handle.CanCollide = collided
+	end
+	busy = false
+	if not ok then
+		warn("[Rock Grabber] player grab: " .. tostring(err))
+		setBringStatus("error, see console")
+	else
+		setBringStatus(string.format("brought %d of %d", #brought, tried))
+	end
+end
+
+local function everyoneByDistance()
+	local myRoot = rootOf(LocalPlayer)
+	local found, distances = {}, {}
+	for _, player in Players:GetPlayers() do
+		local root = player ~= LocalPlayer and rootOf(player)
+		if myRoot and root then
+			distances[player] = (root.Position - myRoot.Position).Magnitude
+			table.insert(found, player)
+		end
+	end
+	table.sort(found, function(a, b) return distances[a] < distances[b] end)
+	return found
+end
+
+local BringTarget = BringSection:CreateDropdown({ Name = "Player", Players = true })
+BringSection:CreateButton({
+	Name = "Bring player",
+	Callback = function()
+		local player = BringTarget:Get()
+		if player then bringPlayers({ player }) else setBringStatus("pick a player first") end
+	end,
+})
+BringSection:CreateButton({ Name = "Bring everyone", Callback = function() bringPlayers(everyoneByDistance()) end })
+BringSection:CreateButton({ Name = "Stop", Callback = function() bringRun += 1 end })
+BringStatus = BringSection:CreateLabel("Player grab: needs your rock on its leash")
+
 local AdminTab = Window:CreateTab({ Name = "Protection", Icon = "shield" })
 local AdminSection = AdminTab:CreateSection("Admin alert")
 local AdminToggle = AdminSection:CreateToggle({
@@ -1156,6 +1312,7 @@ end
 local function stopOtherModules()
 	FarmToggle:Set(false)
 	FlingToggle:Set(false)
+	bringRun += 1
 	for player in autoEnabled do setGrabSwitch(player, false) end
 	local lockWasOn = LockToggle:Get()
 	if lockWasOn then LockToggle:Set(false) end
