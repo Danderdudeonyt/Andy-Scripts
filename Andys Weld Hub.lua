@@ -87,13 +87,14 @@ local R15_PUSH_LIFT = 48 -- studs per second up that a push gives them
 -- They only move sideways while you push, so steering is one step after another. Measured: pushing with 3, 5 and 8
 -- studs per second moves them about 2, 9 and 25 studs, a little less against their front or back.
 local R15_STEP_BASE, R15_STEP_ROOT, R15_FRONT_EXTRA = 0.5, 1.6, 1.15
-local R15_SHORTEST_STEP, R15_LONGEST_STEP = 3, 16 -- studs
+-- Harder pushes drive you into them, and the game throws them out spinning.
+local R15_SHORTEST_STEP, R15_LONGEST_STEP = 2, 6 -- studs
 local R15_STEP_PAUSE = 0.45 -- seconds after a push until you have seen where it got them
 local R15_CALM = 0.2 -- seconds you hold them before a push. Pushed while falling they shoot off
 local R15_BACK_OFF = 0.1 -- seconds you leave them before a push. Turning right under them knocks them over
 local R15_UPRIGHT = 0.95 -- how upright they have to be for a push, 1 is completely
 local R15_FOOT_OUT = 0.3 -- studs your lower end is away from under their middle. Further out lifts and moves them less
-local R15_PRESS, R15_REACH = 0.1, -0.03 -- studs you lean into their hip, and reach above it
+local R15_PRESS, R15_REACH = 0.05, -0.03 -- studs you lean into their hip, and reach above it
 -- Pushes slowly turn them. Turning yourself a little the other way turns them back.
 local R15_TURN_BACK, R15_MOST_TURN = 0.4, math.rad(8) -- radians per radian they are off, radians
 local R15_TOO_LOW = 7 -- studs below the wanted height where you lift them before pushing. Pushed on the ground they shoot off
@@ -326,6 +327,20 @@ local function solidBottom(root)
 	return bottom
 end
 
+-- How far the solid parts of someone reach to one side at that height.
+local function solidReach(root, direction, height)
+	local reach = 0
+	for _, part in root.Parent:GetChildren() do
+		if part:IsA("BasePart") and part.CanCollide then
+			local middle, half = root.CFrame:PointToObjectSpace(part.Position), part.Size / 2
+			if math.abs(middle.Y - height) <= half.Y then
+				reach = math.max(reach, middle:Dot(direction) + math.abs(half:Dot(direction)))
+			end
+		end
+	end
+	return reach
+end
+
 local function yawOf(frame)
 	local look = frame.LookVector
 	return math.atan2(-look.X, -look.Z)
@@ -388,8 +403,8 @@ local function carryR15(player, myRoot, mode, stillWanted)
 
 	-- Your side runs from under their middle up against the hip that faces away from where they should go.
 	local function leanAgainst(direction)
-		local halfBody = math.abs(direction.X) > 0.5 and theirRoot.Size.X / 2 or theirRoot.Size.Z / 2
 		local high = -0.4 * theirRoot.Size.Y
+		local halfBody = solidReach(theirRoot, -direction, high)
 		local low = math.max(0.01 - feet, high - 1.1 * myRoot.Size.Y)
 		local foot, hip = Vector3.new(0, low, 0) - direction * R15_FOOT_OUT, Vector3.new(0, high, 0) - direction * (halfBody - R15_PRESS)
 		local along = (hip - foot).Unit
@@ -1117,7 +1132,7 @@ LiftHeight = LiftSection:CreateSlider({
 })
 ControlSpeed = LiftSection:CreateSlider({
 	Name = "Control speed",
-	Min = 5, Max = 40, Default = 15, Step = 1, Suffix = " studs/s",
+	Min = 5, Max = 40, Default = 10, Step = 1, Suffix = " studs/s",
 	Flag = "ControlSpeed",
 })
 LaunchPower = LiftSection:CreateSlider({
