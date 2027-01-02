@@ -76,22 +76,20 @@ local LID_OFFSET = 2.2 -- studs; overlaps their head, which pushes them back dow
 local RETURN_TIME = 0.3 -- seconds you are held still back at your old spot
 -- R15 players stand on a sensor under their hips instead of on their legs, so they need another grip. Measured in
 -- Murder Mystery 2. Lying under their feet you are their floor: the closer you are, the faster they rise, they never
--- bounce and they stop dead sideways. Standing inside them, their sensor misses you and they follow your speed.
+-- bounce and they stop dead sideways.
 local R15_RISE = 27.2 -- studs per second up for every stud you are closer than where they rest on you
-local R15_REST = 0.03 -- studs closer than your body's thickness, so they never lose their floor
-local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs; lower and their sensor feels you
-local R15_UP, R15_SINK = 1.25, 1.4 -- rising speed per speed of yours, and how fast they sink at none
-local R15_PUSH = 60 -- studs per second squared sideways for every stud per second you move
-local R15_SIDE_GAIN, R15_MOST_SIDE = 4, 200 -- per second, studs per second squared
-local R15_TURN = 0.9 -- radians per second you have to spin so that they do not turn
-local R15_TURN_GAIN, R15_MOST_TURN = 1.5, 2 -- per second, radians per second
-local R15_LEARN_TURN = 0.3
-local R15_MOST_TRIM = 3 -- studs per second up or down while inside them; more throws them around
--- Through their hips you would kick them into a tumble, so you step out in front, up, and then into them.
-local R15_WAY_IN, R15_WAY_STEP = 6, 0.1 -- studs, seconds per step
+local R15_REST = 0.01 -- studs closer than your body's thickness, so they never lose their floor
+-- To move them you lean from under their feet up against their hip and push. That also lifts them, so every push is
+-- followed by a short drop. Pushing and dropping take turns while you steer.
+local R15_PUSH_TIME, R15_DROP_TIME = 0.2, 0.25 -- seconds
+local R15_TRAVEL = 1.9 -- studs they move per push for every stud per second of yours
+local R15_LEAST_PUSH, R15_MOST_PUSH = 2, 12 -- studs per second
+local R15_DROP_PER_STUD = 0.03 -- seconds more drop for every stud they are too high
+local R15_LEAST_DROP, R15_MOST_DROP = 0.05, 0.45 -- seconds
 -- They only ever rise on you, so going down is letting them drop and catching them again.
 local R15_TOO_HIGH = 1.5 -- studs above the wanted height before you let them drop
-local R15_DROP, R15_CATCH = 0.18, 0.08 -- seconds
+local R15_SINK_DROP, R15_SINK_CATCH = 0.15, 0.12 -- seconds
+local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs for the launch
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
 -- Holding on is what makes them faster: about 350000 studs per second more every second.
 local FLING_SPEED = 32000 -- studs per second
@@ -315,64 +313,66 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local theirRoot = rootOf(player)
 	local theirHumanoid = player.Character:FindFirstChildOfClass("Humanoid")
 	local feet = theirRoot.Size.Y / 2 + theirHumanoid.HipHeight
-	local rest = R15_REST - feet - myRoot.Size.Z / 2 - 0.02
+	local rest = R15_REST - feet - myRoot.Size.Z / 2
 	local inside = solidBottom(myRoot) - solidBottom(theirRoot) + R15_INSIDE
 	local startHeight = standingHeight(theirRoot, feet)
 	local goal = startHeight + (mode == "control" and CONTROL_CLEARANCE or 0)
-	local facing = yawOf(theirRoot.CFrame)
-	local turn = R15_TURN
-	local sent = {} -- what you did to them that you cannot see yet
-	local offset, push, spin = CFrame.new(0, -20, 0), Vector3.zero, Vector3.zero
+	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local sinking = false
-	local steeringSince
+	local toMove = Vector3.zero -- studs they still have to go sideways
+	local cycleStart, dropTime, leanOffset, leanPush
 	local lastText, failure, finished
+
+	local function letDrop()
+		offset, push = CFrame.new(0, -20, 0), Vector3.zero
+	end
 
 	local function lie(up)
 		offset = CFrame.new(0, rest + math.max(up, 0) / R15_RISE, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
-		push, spin = Vector3.zero, Vector3.zero
-		steeringSince = nil
-		table.clear(sent) -- their floor stops them sideways
+		push = Vector3.zero
+		cycleStart, toMove = nil, Vector3.zero
 	end
 
-	local function stepInside(up, wanted, now, dt)
-		steeringSince = steeringSince or now
-		up = math.clamp(up, -R15_MOST_TRIM, R15_MOST_TRIM)
-		local seen = flat(theirRoot.AssemblyLinearVelocity)
-		local yaw = yawOf(theirRoot.CFrame)
-		for _, past in sent do
-			seen += past.side * past.dt
-			yaw += past.turn * past.dt
-		end
-		local side = (wanted - seen) * R15_SIDE_GAIN
-		if side.Magnitude > R15_MOST_SIDE then side = side.Unit * R15_MOST_SIDE end
-		local off = (facing - yaw + math.pi) % (2 * math.pi) - math.pi
-		turn = math.clamp(turn + off * R15_LEARN_TURN * dt, -R15_MOST_TURN, R15_MOST_TURN)
-		local turning = math.clamp(off * R15_TURN_GAIN, -R15_MOST_TURN, R15_MOST_TURN)
-		table.insert(sent, { at = now, dt = dt, side = side, turn = turning })
+	-- Your side runs from under their middle up against the hip that faces away from where they should go.
+	local function leanAgainst(direction)
+		local halfBody = math.abs(direction.X) > 0.5 and theirRoot.Size.X / 2 or theirRoot.Size.Z / 2
+		local high = -0.4 * theirRoot.Size.Y
+		local low = math.max(0.01 - feet, high - 1.1 * myRoot.Size.Y)
+		local foot, hip = Vector3.new(0, low, 0), Vector3.new(0, high, 0) - direction * halfBody
+		local along = (hip - foot).Unit
+		local outward = (direction * along.Y - Vector3.yAxis * along:Dot(direction)).Unit
+		return CFrame.fromMatrix((foot + hip) / 2 - outward * myRoot.Size.X / 2, outward, along, outward:Cross(along))
+	end
 
-		local steps = (now - steeringSince) / R15_WAY_STEP
-		if steps < 2 then
-			offset = CFrame.new(0, steps < 1 and rest or inside, R15_WAY_IN)
-			push, spin = Vector3.zero, Vector3.zero
-			table.clear(sent)
-			facing = yawOf(theirRoot.CFrame)
-			return
+	local function shove(wanted, height, now, dt)
+		if not cycleStart then toMove = wanted * (R15_PUSH_TIME + R15_DROP_TIME) end
+		toMove += wanted * dt
+		if not cycleStart or now - cycleStart >= R15_PUSH_TIME + dropTime then
+			cycleStart = now
+			dropTime = math.clamp(R15_DROP_TIME + (height - goal) * R15_DROP_PER_STUD, R15_LEAST_DROP, R15_MOST_DROP)
+			-- You can only push squarely against one of their four sides, so take the one with the most way left.
+			local facing = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0)
+			local left = facing:VectorToObjectSpace(toMove)
+			local sideways = math.abs(left.X) > math.abs(left.Z)
+			local direction = sideways and Vector3.new(math.sign(left.X), 0, 0) or Vector3.new(0, 0, math.sign(left.Z))
+			local speed = math.clamp(left:Dot(direction) / R15_TRAVEL, R15_LEAST_PUSH, R15_MOST_PUSH)
+			toMove -= facing:VectorToWorldSpace(direction * speed * R15_TRAVEL)
+			leanOffset, leanPush = leanAgainst(direction), direction * speed - Vector3.new(0, 10, 0)
 		end
-		offset = CFrame.new(0, inside, 0)
-		-- What you send counts from where they face.
-		push = CFrame.Angles(0, -yaw, 0):VectorToWorldSpace(side * (1 / R15_PUSH))
-			+ Vector3.new(0, (up + R15_SINK) / R15_UP, 0)
-		spin = Vector3.new(0, turn + turning, 0)
+		if now - cycleStart < R15_PUSH_TIME then
+			offset, push = leanOffset, leanPush
+		else
+			letDrop()
+		end
 	end
 
 	local function step(dt)
 		if finished or not theirRoot.Parent then return end
 		local now = os.clock()
-		while sent[1] and now - sent[1].at > liftDelay do table.remove(sent, 1) end
 		local height = theirRoot.Position.Y
 		local text
 		if mode == "launch" then
-			offset, push, spin = CFrame.new(0, inside, 0), Vector3.new(0, FLING_SPEED, 0), Vector3.zero
+			offset, push = CFrame.new(0, inside, 0), Vector3.new(0, FLING_SPEED, 0)
 			text = "rocketing"
 		else
 			local steer = Vector3.zero
@@ -387,10 +387,10 @@ local function carryR15(player, myRoot, mode, stillWanted)
 			local up = math.clamp((goal - height) * 1.5, -ELEVATOR_SPEED, ELEVATOR_SPEED)
 			sinking = height > goal + (sinking and 0.3 or R15_TOO_HIGH)
 			if flat(steer).Magnitude > 0 then
-				stepInside(up, flat(steer), now, dt)
+				shove(flat(steer), height, now, dt)
 			else
 				lie(up)
-				if sinking and now % (R15_DROP + R15_CATCH) < R15_DROP then offset = CFrame.new(0, -20, 0) end
+				if sinking and now % (R15_SINK_DROP + R15_SINK_CATCH) < R15_SINK_DROP then letDrop() end
 			end
 		end
 		if text ~= lastText then
@@ -403,7 +403,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		if not myRoot.Parent or not theirRoot.Parent then return end
 		myRoot.CFrame = offset
 		myRoot.AssemblyLinearVelocity = push
-		myRoot.AssemblyAngularVelocity = spin
+		myRoot.AssemblyAngularVelocity = Vector3.zero
 		lockTo(myRoot, theirRoot)
 	end
 	local function showTruePosition()
