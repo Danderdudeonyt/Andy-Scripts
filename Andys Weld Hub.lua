@@ -315,6 +315,7 @@ end
 local function carryR15(player, myRoot, mode, stillWanted)
 	local theirRoot = rootOf(player)
 	local theirHumanoid = player.Character:FindFirstChildOfClass("Humanoid")
+	local myHumanoid = myRoot.Parent:FindFirstChildOfClass("Humanoid")
 	local feet = theirRoot.Size.Y / 2 + theirHumanoid.HipHeight
 	local rest = R15_REST - feet - myRoot.Size.Z / 2
 	local inside = solidBottom(myRoot) - solidBottom(theirRoot) + R15_INSIDE
@@ -409,6 +410,11 @@ local function carryR15(player, myRoot, mode, stillWanted)
 
 	local function hold()
 		if not myRoot.Parent or not theirRoot.Parent then return end
+		-- Their game only lets you push them while it sees you falling. In any other state you are just a floor.
+		myHumanoid.PlatformStand = false
+		if myHumanoid:GetState() ~= Enum.HumanoidStateType.Freefall then
+			myHumanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+		end
 		myRoot.CFrame = offset
 		myRoot.AssemblyLinearVelocity = push
 		myRoot.AssemblyAngularVelocity = Vector3.zero
