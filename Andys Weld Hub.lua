@@ -102,6 +102,9 @@ local R15_SEEN_LATE = 0.3 -- seconds until you see what you did to them
 -- pushing and dropping.
 local R15_FOLLOW = 105 -- studs per second squared for every stud per second you move
 local R15_FOLLOW_GAIN, R15_MOST_FOLLOW = 4, 250 -- per second, studs per second squared
+-- Lying a hair too close lifts them all the time, so you learn how much to hold against it.
+local R15_LIFT_GUESS, R15_MOST_LIFT = 70, 200 -- studs per second squared
+local R15_LEARN_LIFT = 8 -- per second squared for every stud they are off, at most 5 studs
 local R15_INSIDE = 0.12 -- studs the bottom of your body stays above theirs for the launch
 -- Everyone else gets at most about 32768 studs per second of your speed, so sending more changes nothing.
 -- Holding on is what makes them faster: about 350000 studs per second more every second.
@@ -334,6 +337,7 @@ local function carryR15(player, myRoot, mode, stillWanted)
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local sinking, sinkStart = false, 0
 	local sent = {} -- speed you gave them that you cannot see yet
+	local lift = R15_LIFT_GUESS
 	local cycleStart, dropTime, leanOffset, leanPush
 	local startYaw = yawOf(theirRoot.CFrame)
 	local lastText, failure, finished
@@ -404,9 +408,10 @@ local function carryR15(player, myRoot, mode, stillWanted)
 		local pull = (wanted + Vector3.new(0, up, 0) - speed) * R15_FOLLOW_GAIN
 		if pull.Magnitude > R15_MOST_FOLLOW then pull = pull.Unit * R15_MOST_FOLLOW end
 		table.insert(sent, { at = now, gain = pull * dt })
+		lift = math.clamp(lift + math.clamp(height - goal, -5, 5) * R15_LEARN_LIFT * dt, -R15_MOST_LIFT, R15_MOST_LIFT)
 		offset = CFrame.new(0, rest, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
 		-- What you send counts from where they face.
-		push = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0):VectorToObjectSpace(pull / R15_FOLLOW)
+		push = CFrame.Angles(0, yawOf(theirRoot.CFrame), 0):VectorToObjectSpace((pull - Vector3.new(0, lift, 0)) / R15_FOLLOW)
 		cycleStart = nil
 	end
 
