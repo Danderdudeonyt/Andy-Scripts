@@ -84,19 +84,19 @@ local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand 
 local LIFT_DELAY = 0.5 -- seconds between you pushing and seeing them move, until a lift has measured it
 local PUSH_PER_STUD = 2300 -- studs per second squared for every stud you overlap their feet
 local SPEED_UP_TIME = 0.07 -- seconds before a push shows as movement
-local DROP_TIME = 0.05 -- seconds of a small gap under their feet
-local DROP_SPEED = 20 -- studs per second they lose in that time
+local DROP_TIME = 0.1 -- seconds of a small gap under their feet; positions are sent about every 0.05, so less gets lost
+local DROP_SPEED = 22 -- studs per second they lose in that time
 local MOST_SIDE_PUSH = 300 -- studs per second squared
 local SIDE_SPEED = 1 / 60 -- sideways speed to send for every stud per second squared of push
 local WALKING_ON_GROUND = 8 -- studs per second at which they count as walking
 local WALKING_IN_AIR = 50 -- same, faster than you ever steer them
-local KICK_OVERLAP = 0.35 -- studs
-local KICK_TIME = 0.05 -- seconds
-local KICK_SPEED = 60 -- studs per second a kick gives them
+local KICK_OVERLAP = 0.5 -- studs
+local KICK_TIME = 0.1 -- seconds, same as above
+local KICK_SPEED = 115 -- studs per second a kick gives them
 local TOO_FAST = 150 -- studs per second sideways; they are dropped, because landing stops them
 local KICK_REST = -6 -- studs; where you wait between kicks
 local ELEVATOR_SPEED = 30 -- studs per second
-local LAUNCH_PUSH = 800 -- studs per second squared
+local LAUNCH_PUSH = 400 -- studs per second squared
 local LAUNCH_TIMEOUT = 5 -- seconds
 local LAUNCHED_HEIGHT = 15 -- studs
 local JUMP_SPEED = 15 -- studs per second up at which they count as jumping
@@ -1442,7 +1442,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 		local away = height - self.nextPosition.Y
 		if self.walks then
-			if kickLeft <= 0 and theirWalk < TOO_FAST and self.nextSpeed.Y < math.clamp(away * 1.2, -30, 40) - KICK_SPEED / 2 then kickLeft = KICK_TIME end
+			if kickLeft <= 0 and theirWalk < TOO_FAST and self.nextSpeed.Y < math.clamp(away * 1.2, -30, 75) - KICK_SPEED / 2 then kickLeft = KICK_TIME end
 			local kicking = kickLeft > 0
 			kickLeft -= self.dt
 			if kicking then
