@@ -23,8 +23,7 @@ local R6_THICKNESS = 0.5 -- studs from your middle to your back
 local R6_WIDTH = 2 -- studs across the torso
 local STANDING_ON_YOU = 3.5 -- studs from your middle to theirs when they stand on you lying flat
 local PUSH_PER_STUD = 2300 -- studs per second squared for every stud you overlap their feet
-local DROP_TIME = 0.1 -- seconds of a hair-thin gap under their feet, the only way down
-local DROP_SPEED = 22 -- studs per second they lose in that time
+local PULL_PER_SPEED = 85 -- studs per second squared down for every stud per second you move down under their feet
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second you slide under their feet
 -- Someone who walks cannot be carried like that: each step pushes you both, and you see it half a second too
 -- late. They get kicks instead, which are you sweeping past under their feet from one side to the other.
@@ -275,7 +274,6 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	local ride = { startHeight = standingHeight(theirRoot, fit.feet), startedAt = os.clock() }
 	local offset, push = CFrame.new(0, -20, 0), Vector3.zero
 	local sent = {} -- what you did to them that you cannot see yet
-	local dropDebt, dropLeft = 0, 0
 	local backwards = Vector3.new(0, 0, 1)
 	local finished, lastText, failure
 	-- For the kicks: where they are right now, corrected by what you see. History is what it was before.
@@ -320,25 +318,12 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		return steer - ride.walk
 	end
 
-	-- Up is gradual: the further you overlap their feet, the harder they are pushed. Down is not: any gap
-	-- and they fall. So they are lowered with short, counted drops.
+	-- Up: the further you overlap their feet, the harder they are pushed. Down: they follow the speed of what
+	-- they stand on. Never a gap, not even for a moment: how long it lasts for them differs every time.
+	-- Call it after slideUnder, which sets the rest of your speed.
 	local function pushVertically(acceleration)
-		local dt = ride.dt
-		if acceleration >= 0 then
-			dropDebt = math.max(0, dropDebt - acceleration * dt)
-			dropLeft = 0
-			place(acceleration / PUSH_PER_STUD - STANDING_ON_YOU)
-			return acceleration
-		end
-		dropDebt -= acceleration * dt
-		if dropLeft <= 0 and dropDebt >= DROP_SPEED then
-			dropDebt -= DROP_SPEED
-			dropLeft = DROP_TIME
-		end
-		local dropping = dropLeft > 0
-		dropLeft -= dt
-		place(dropping and -STANDING_ON_YOU - 0.1 or -STANDING_ON_YOU)
-		return dropping and -DROP_SPEED / DROP_TIME or 0
+		place(math.max(acceleration, 0) / PUSH_PER_STUD - STANDING_ON_YOU)
+		push += Vector3.new(0, math.min(acceleration, 0) / PULL_PER_SPEED, 0)
 	end
 
 	-- Stays under their feet the whole time.
@@ -360,8 +345,9 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 		end
 
 		local climb = math.clamp((height - self.nextPosition.Y) * 1.2, -25, ELEVATOR_SPEED)
-		local up = pushVertically(math.clamp((climb - self.nextSpeed.Y) * 2.5, -100, 120))
+		local up = math.clamp((climb - self.nextSpeed.Y) * 2.5, -100, 120)
 		remember(up, slideUnder(((wanted or Vector3.zero) - flat(self.nextSpeed)) * 2))
+		pushVertically(up)
 	end
 
 	-- A floor below them that comes and goes, so they can jump from it but not run off on it.
@@ -586,7 +572,7 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	-- Spreads what the kicks still do to them over the time you will see it in.
 	local function startContact()
 		ride.sweeping = false
-		sent, dropDebt, dropLeft = {}, 0, 0
+		sent = {}
 		local parts = 10
 		for part = 1, parts do
 			table.insert(sent, {
