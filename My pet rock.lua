@@ -3,6 +3,7 @@ if not game:IsLoaded() then game.Loaded:Wait() end
 local SN = loadstring(game:HttpGet("https://scriptnow.net/ui/v1.luau"))()
 
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local StarterGui = game:GetService("StarterGui")
@@ -39,6 +40,8 @@ local ADMIN_RETRY = 8 -- seconds before repeating a lookup Roblox did not answer
 local ADMIN_SOUND_REPEATS = 7
 local MASS_PULL_WINDOW = 1 -- seconds
 local ADMIN_LOG_FILE = "RockGrabberAdmins.json"
+local ANNOUNCEMENT_FILE = "RockGrabberAnnouncements.json" -- wording of the game's popups, to tune the admin detection
+local ANNOUNCEMENT_LIMIT = 200
 local INVISIBLE_TIME = 2 -- seconds a whole body must stay invisible, so spawning does not count
 local STEAL_ALL_MINIMUM = 3 -- rocks reset to zero inside the window before it counts as "STEAL ALL"
 local STEAL_ALL_WINDOW = 3 -- seconds
@@ -799,6 +802,8 @@ local invisibleSince = {}
 local rockTotals = {}
 local resets, gains = {}, {}
 local stealDecideAt
+local announcedSteals = {}
+local stealAllNamedAt = -math.huge
 local lastYearAll = -math.huge
 local wasHolding = {}
 local recentPulls = {}
@@ -1019,7 +1024,9 @@ local function watchRockTimes()
 		stealDecideAt = nil
 		table.clear(resets)
 		table.clear(gains)
-		if thief == nil then
+		if now - stealAllNamedAt < 10 then
+			return
+		elseif thief == nil then
 			serverWideAction("used STEAL ALL", "STEAL ALL used", "Several rocks were reset at once.")
 		elseif thief ~= LocalPlayer and thief.Parent == Players then
 			recordSign(thief, "used STEAL ALL", "confirmed", "STEAL ALL used", thief.Name .. " just stole several rocks at once.")
@@ -1052,6 +1059,125 @@ local function watchMassPull()
 	if #recentPulls >= MASS_PULL_MINIMUM and #recentPulls > stowed and now - lastMassPull > 15 then
 		lastMassPull = now
 		serverWideAction("used PULL OUT ALL", "PULL OUT ALL used", "Rocks were pulled out all at once.")
+	end
+end
+
+-- Announcements use display names, which are not unique. Everything logged is the username.
+local function playersCalled(name)
+	local found = {}
+	for _, player in Players:GetPlayers() do
+		if player.Name == name then return { player } end
+		if player.DisplayName == name then table.insert(found, player) end
+	end
+	return found
+end
+
+local function announcedAction(people, sign, title, content)
+	if #people == 1 then
+		if people[1] ~= LocalPlayer then
+			recordSign(people[1], sign, "confirmed", title, people[1].Name .. " " .. content)
+		end
+		return
+	end
+	local names = {}
+	for _, player in people do table.insert(names, player.Name) end
+	adminAlert(title, "Several players share that display name: " .. table.concat(names, ", "))
+end
+
+local function onStealAnnounced(thiefName, victimName)
+	if type(thiefName) ~= "string" then return end
+	local now = os.clock()
+	local people = playersCalled(thiefName)
+	if #people == 0 then return end
+
+	dropOld(announcedSteals, now, STEAL_ALL_WINDOW)
+	table.insert(announcedSteals, { at = now, thief = thiefName, victim = tostring(victimName) })
+	local victims, count = {}, 0
+	for _, steal in announcedSteals do
+		if steal.thief == thiefName and not victims[steal.victim] then
+			victims[steal.victim] = true
+			count += 1
+		end
+	end
+	if count >= STEAL_ALL_MINIMUM and now - stealAllNamedAt >= 10 then
+		stealAllNamedAt = now
+		announcedAction(people, "used STEAL ALL", "STEAL ALL used", "just stole everyone's rocks.")
+	end
+end
+
+local function saveAnnouncement(text)
+	local pattern = string.gsub(text, "%d+", "#")
+	local names = {}
+	for _, player in Players:GetPlayers() do
+		for _, name in { player.Name, player.DisplayName } do
+			table.insert(names, (string.gsub(name, "%d+", "#")))
+		end
+	end
+	table.sort(names, function(a, b) return #a > #b end)
+	for _, name in names do
+		local first, last = string.find(pattern, name, 1, true)
+		if first then pattern = string.sub(pattern, 1, first - 1) .. "<player>" .. string.sub(pattern, last + 1) end
+	end
+	pcall(function()
+		local saved = isfile(ANNOUNCEMENT_FILE) and HttpService:JSONDecode(readfile(ANNOUNCEMENT_FILE)) or {}
+		if #saved >= ANNOUNCEMENT_LIMIT or table.find(saved, pattern) then return end
+		table.insert(saved, pattern)
+		writefile(ANNOUNCEMENT_FILE, HttpService:JSONEncode(saved))
+	end)
+end
+
+-- The player named first in the text, preferring the longest match when names overlap.
+local function playersNamedIn(text)
+	local bestAt, bestName
+	for _, player in Players:GetPlayers() do
+		for _, name in { player.Name, player.DisplayName } do
+			local at = #name >= 3 and string.find(text, name, 1, true)
+			if at and (not bestAt or at < bestAt or (at == bestAt and #name > #bestName)) then
+				bestAt, bestName = at, name
+			end
+		end
+	end
+	return bestName and playersCalled(bestName) or {}, bestName
+end
+
+local function onPopup(text)
+	if type(text) ~= "string" then return end
+	saveAnnouncement(text)
+	local people, name = playersNamedIn(text)
+	if #people == 0 then return end
+
+	local first, last = string.find(text, name, 1, true)
+	local rest = string.lower(string.sub(text, 1, first - 1) .. " " .. string.sub(text, last + 1))
+	local everyone = string.find(rest, "%f[%a]all%f[%A]") or string.find(rest, "every", 1, true)
+	if everyone and (string.find(rest, "stole", 1, true) or string.find(rest, "steal", 1, true)) then
+		stealAllNamedAt = os.clock()
+		announcedAction(people, "used STEAL ALL", "STEAL ALL used", "just stole everyone's rocks.")
+	elseif everyone and string.find(rest, "pull", 1, true) then
+		lastMassPull = os.clock()
+		announcedAction(people, "used PULL OUT ALL", "PULL OUT ALL used", "pulled out everyone's rocks.")
+	elseif everyone and string.find(rest, "year", 1, true) then
+		lastYearAll = os.clock()
+		announcedAction(people, "used +1 YEAR ALL", "+1 YEAR ALL used", "gave everyone a year.")
+	elseif string.find(rest, "invisib", 1, true) then
+		announcedAction(people, "went invisible", "Admin went invisible", "went invisible.")
+	end
+end
+
+local function listenToAnnouncements()
+	for name, handler in { Publish_Chat_Message = onStealAnnounced, NOTIFICATION = onPopup } do
+		local remote = ReplicatedStorage:FindFirstChild(name)
+		if not remote then
+			warn("[Rock Grabber] announcement remote missing: " .. name)
+			continue
+		end
+		local connection
+		connection = remote.OnClientEvent:Connect(function(...)
+			if not running() then
+				connection:Disconnect()
+			elseif AdminToggle:Get() then
+				handler(...)
+			end
+		end)
 	end
 end
 
@@ -1124,6 +1250,7 @@ AdminLogSection:CreateButton({
 })
 
 local function startAdminAlert()
+	listenToAnnouncements()
 	if type(request) == "function" then
 		adminLoop(0.3, checkNextAdmin)
 	else
