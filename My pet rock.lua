@@ -93,6 +93,8 @@ local SWEEPS = {
 	hold = { height = -2.8, reach = 6, speed = 37, contact = 0.03, rest = 0.13 },
 	steer = { height = -3.25, reach = 4, speed = 32, contact = 0.04, rest = 0.13 }, -- softer, so more of it goes sideways
 	launch = { height = -2.7, reach = 3, speed = 95, contact = 0.05, rest = 0.2 }, -- shorter is slower, which kicks harder
+	-- The ground swallows a quick sweep, so this one stops under them for a moment.
+	liftOff = { height = -3.1, reach = 4, speed = 30, contact = 0.07, rest = 0.14, stop = 0.07 },
 }
 local FLOOR_GRIP = 90 -- studs per second squared for every stud per second the floor moves under their feet
 local SIDE_CAUTION = 0.6 -- how much of a wrong sideways speed one kick corrects
@@ -1358,11 +1360,15 @@ local LIFT_MODES = {
 		return "WASD, Space and Ctrl move"
 	end,
 	launch = function(ride)
-		if ride.thrown and ride.theirHeight - ride.startHeight > LAUNCHED_HEIGHT and ride.now - ride.kickedAt > liftDelay then
+		if ride.thrown and ride.theirHeight - ride.startHeight > LAUNCHED_HEIGHT and ride.now - (ride.kickedAt or ride.startedAt) > liftDelay then
 			return nil, "launched"
 		end
 		if ride.now - ride.startedAt > LAUNCH_TIMEOUT then return nil, "could not launch" end
 		ride.thrown = ride.thrown or ride:launch()
+		if ride.thrown and ride:onGround() and ride.now - (ride.kickedAt or ride.startedAt) > liftDelay + 0.2 then
+			ride.thrown = false -- it did not reach them
+			ride:startOver()
+		end
 		return "launching"
 	end,
 	superJump = function(ride)
@@ -1418,15 +1424,25 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 	-- Beside them, touching nothing. Changing sides is what kicks.
 	function ride:beside(sweep)
 		self.sweep = sweep
-		place(sweep.height, side * sweep.reach)
+		local stopped = sweep.stop and self.kickedAt and self.now - self.kickedAt < sweep.stop
+		place(sweep.height, stopped and 0 or side * sweep.reach)
+	end
+
+	function ride:onGround() return self.theirHeight < self.startHeight + 3 and self.theirSpeed.Y < 10 end
+
+	-- Every third kick is one for the ground as long as you see them on it: you see them leave it late.
+	function ride:liftOffOr(sweep)
+		if not self:onGround() then return sweep end
+		self.groundKicks = (self.groundKicks or 0) + 1
+		return self.groundKicks % 3 == 1 and SWEEPS.liftOff or sweep
 	end
 
 	function ride:canKick() return self.now - (self.kickedAt or 0) >= self.sweep.rest end
 
 	function ride:kick(sweep, wanted)
 		side = -side
-		self:beside(sweep)
 		self.kickedAt = self.now
+		self:beside(sweep)
 		self.gained = Vector3.new(0, sweep.speed, 0) + self:pushSideways(wanted)
 	end
 
@@ -1456,10 +1472,10 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 			self.raise = math.clamp((self.raise or 0) + missing * HEIGHT_TRIM * self.dt, -15, 15)
 		end
 		local climb = math.clamp((height + (self.raise or 0) - self.nextHeight) * 1.2, -SINK_SPEED, ELEVATOR_SPEED)
-		local onGround = climb > 0 and self.theirHeight < self.startHeight + 3 and self.theirSpeed.Y < 10
+		local onGround = climb > 0 and self:onGround()
 		if self:canKick() and (onGround or self.nextSpeed.Y < climb - usual.speed / 2) then
 			local sinking = climb - self.nextSpeed.Y > usual.speed * 1.2
-			self:kick(sinking and SWEEPS.hold or usual, wanted)
+			self:kick(self:liftOffOr((onGround or sinking) and SWEEPS.hold or usual), wanted)
 		end
 	end
 
@@ -1475,10 +1491,10 @@ local function carryPlayer(player, myRoot, mode, stillWanted)
 
 	-- Returns true once they have been kicked to full speed.
 	function ride:launch()
-		self:beside(SWEEPS.launch)
+		self:beside(self.sweep or SWEEPS.launch)
 		if self:canKick() and self.now - self.startedAt >= LOCK_TIME then
 			if LaunchPower:Get() - self.nextSpeed.Y < SWEEPS.launch.speed / 2 then return true end
-			self:kick(SWEEPS.launch)
+			self:kick(self:liftOffOr(SWEEPS.launch))
 		end
 		return false
 	end
