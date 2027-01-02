@@ -33,9 +33,7 @@ local PROMPT_CONFIRM = 1 -- seconds an automatic grab waits for the steal prompt
 local PROMPT_HOLD = 60 -- seconds to wait for an answer to the steal prompt before moving on
 local GRAB_SOUND = "rbxasset://sounds/electronicpingshort.wav"
 local GRAB_SOUND_REPEATS = 3
-local STEAL_BACK_PRODUCT = 2665695337 -- the game's own "STEAL BACK" offer, read from its button script
-local THEFT_CONFIRM = 3 -- seconds to see the theft on your own rock or in the game's offer
-local STEAL_BACK_ANSWER = 90 -- seconds to answer the steal back prompt
+local THEFT_CONFIRM = 3 -- seconds to see the theft on your own rock
 local DISCONNECT_GRACE = 2 -- seconds a "STEAL ALL" disconnect waits to see whether your rock needs taking back
 local ADMIN_PASS_ID = 982401307 -- ADMIN PACK gamepass, read from the game's pass list (place version 778)
 local ADMIN_SPEED_BONUS = 10 -- the pack's "+10 SPEED" button
@@ -1148,14 +1146,6 @@ local function setTakebackStatus(text)
 	if running() then TakebackStatus:SetText("Takeback: " .. text) end
 end
 
--- The server shows this offer to the victim for a short time after a theft.
-local function stealBackOffered()
-	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-	local panel = playerGui and playerGui:FindFirstChild("Steal_Back")
-	local show = panel and panel:FindFirstChild("Show")
-	return show ~= nil and show:IsA("BoolValue") and show.Value
-end
-
 local function setGrabSwitch(player, on)
 	autoEnabled[player] = on and true or nil
 	autoDone[player] = nil
@@ -1174,26 +1164,6 @@ end
 
 local function takebackWanted()
 	return running() and TakebackToggle:Get()
-end
-
-local function waitForAnswer(state, seconds)
-	local deadline = os.clock() + seconds
-	while takebackWanted() and not state.answer and os.clock() < deadline do task.wait(0.1) end
-	return state.answer
-end
-
--- Opens the game's offer. Returns nil when it is not available, so the thief has to be grabbed instead.
-local function takeBackInstantly(state)
-	if not waitUntil(THEFT_CONFIRM, stealBackOffered) then return nil end
-	local opened, err = pcall(function()
-		MarketplaceService:PromptProductPurchase(LocalPlayer, STEAL_BACK_PRODUCT)
-	end)
-	if not opened then
-		warn("[Rock Grabber] steal back prompt: " .. tostring(err))
-		return nil
-	end
-	setTakebackStatus("confirm the STEAL BACK prompt")
-	return waitForAnswer(state, STEAL_BACK_ANSWER) or "no answer"
 end
 
 local function takeBackFromThief(state)
@@ -1235,14 +1205,14 @@ local function beginTakeback(thief)
 			playPings(5, 1.4)
 			SN:Notify({
 				Title = "YOUR ROCK WAS STOLEN",
-				Content = (thief and "Taken by " .. thief.Name .. ". " or "") .. "Confirm the prompt to take it back.",
+				Content = (thief and "Taken by " .. thief.Name .. ". " or "") .. "Confirm the steal prompt when it opens.",
 				Duration = 15,
 			})
 			setTakebackStatus("your rock was stolen")
 			waitUntil(THEFT_CONFIRM, function() return not busy end)
 			openPrompt = nil
 			state.answer = nil
-			return takeBackInstantly(state) or takeBackFromThief(state)
+			return takeBackFromThief(state)
 		end)
 		if not ok then
 			warn("[Rock Grabber] takeback: " .. tostring(result))
@@ -1263,25 +1233,9 @@ local function onTheftAnnounced(thiefName, victimName)
 	-- Someone else can share your display name, so the theft must also show on your side.
 	task.spawn(function()
 		local mine = waitUntil(THEFT_CONFIRM, function()
-			return stealBackOffered() or (ageSeconds(LocalPlayer) or math.huge) < 10
+			return (ageSeconds(LocalPlayer) or math.huge) < 10
 		end)
 		if mine then beginTakeback(thief) end
-	end)
-end
-
-local function watchStealBackOffer()
-	task.spawn(function()
-		local handled = false
-		while running() do
-			local offered = stealBackOffered()
-			if not offered then
-				handled = false
-			elseif not handled and takebackWanted() then
-				handled = true
-				beginTakeback(nil)
-			end
-			task.wait(0.2)
-		end
 	end)
 end
 
@@ -1432,7 +1386,6 @@ AdminLogSection:CreateButton({
 
 local function startAdminAlert()
 	listenToAnnouncements()
-	watchStealBackOffer()
 	if type(request) == "function" then
 		adminLoop(0.3, checkNextAdmin)
 	else
